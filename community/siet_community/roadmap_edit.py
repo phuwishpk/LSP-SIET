@@ -348,7 +348,10 @@ async def edit_roadmap(
     New nodes are grounded like expanded ones: library passages for the
     instruction inside the saved scope, then the web (saved web mode).
     """
-    usage.set_context(feature="roadmap_edit")
+    usage.set_context(
+        feature="roadmap_edit",
+        user_id=int(session.owner_id) if str(getattr(session, "owner_id", "")).isdigit() else None,
+    )
     instruction = (instruction or "").strip()
     if not instruction:
         raise InvalidInputError(NO_INSTRUCTION)

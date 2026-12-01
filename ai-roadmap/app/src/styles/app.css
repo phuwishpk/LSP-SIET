@@ -1026,10 +1026,15 @@ textarea {
 }
 
 .panel {
-  padding: 24px;
+  position: sticky;
+  top: var(--topbar-h);
+  height: calc(100vh - var(--topbar-h));
+  overflow-y: auto;
+  align-self: start;
+  padding: 20px 22px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 18px;
   background: var(--surface);
   border-left: 1px solid var(--line);
 }
@@ -1120,6 +1125,9 @@ textarea {
   }
 
   .panel {
+    position: static;
+    height: auto;
+    overflow-y: visible;
     border-left: none;
     border-top: 1px solid var(--line);
   }
@@ -2629,4 +2637,266 @@ h1, h2, h3, .h1, .h2, .h3, .card-title {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+
+/* ---- Unified right sidebar: tabs, node Ask AI chat, embedded AI edit ---- */
+
+.sidebar-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+
+.sidebar-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 6px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.sidebar-tab:hover {
+  color: var(--text);
+}
+
+.sidebar-tab-active {
+  background: var(--surface);
+  color: var(--accent-text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.edit-panel-embedded {
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+}
+
+.edit-panel-embedded .edit-panel-foot {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.edit-panel-embedded .edit-panel-actions {
+  justify-content: flex-end;
+}
+
+.ask-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+
+.ask-context-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+
+.ask-context-title {
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.ask-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 180px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.ask-cost-meta {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.ask-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 4px;
+}
+
+.ask-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+}
+
+.ask-msg {
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ask-msg-user {
+  align-self: flex-end;
+  max-width: 90%;
+  background: var(--accent-soft);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+
+.ask-msg-ai {
+  align-self: stretch;
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+
+.ask-msg-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ask-badge {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.ask-refs {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ask-ref-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--link);
+  text-decoration: none;
+}
+
+.ask-ref-link:hover {
+  text-decoration: underline;
+}
+
+.ask-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.ask-web-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.ask-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.ask-textarea {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  resize: vertical;
+}
+
+.ask-send-btn {
+  flex: 0 0 auto;
+  height: 40px;
+  padding: 0 12px;
+}
+
+.ask-user-ledger {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ask-msg-actions {
+  margin-top: 8px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ask-remember-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ask-remember-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.ask-remember-saved {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: transparent;
+  cursor: default;
 }

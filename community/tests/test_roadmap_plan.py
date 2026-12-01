@@ -334,7 +334,15 @@ def test_depth_and_what_blocks_an_expansion():
     assert [roadmap_plan.depth_of(nodes, i) for i in ("n1", "n3", "n4")] == [0, 1, 2]
     assert roadmap_plan.expansion_block(nodes, "n2") is None
     assert roadmap_plan.expansion_block(nodes, "n3") is None
-    assert "ลึกสุด" in roadmap_plan.expansion_block(nodes, "n4")
+    # Depth 2 is now expandable (up to MAX_DEPTH = 5 levels below main)
+    assert roadmap_plan.expansion_block(nodes, "n4") is None
+    deep = list(nodes)
+    parent = "n4"
+    for d in range(3, roadmap_plan.MAX_DEPTH + 1):
+        nid = f"n{d + 2}"
+        deep.append({"id": nid, "label": f"ขั้นลึก {d}", "category": "แนวคิดหลัก", "parent": parent, "order": 1})
+        parent = nid
+    assert "ลึกสุด" in roadmap_plan.expansion_block(deep, parent)
     assert "ไม่พบ" in roadmap_plan.expansion_block(nodes, "nope")
     full = [{"id": f"n{i}", "parent": None} for i in range(1, roadmap_plan.MAX_NODES + 1)]
     assert "ครบ" in roadmap_plan.expansion_block(full, "n1")

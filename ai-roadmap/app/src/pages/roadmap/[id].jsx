@@ -4,11 +4,9 @@ import Link from 'next/link'
 import { useRouter } from 'next/router'
 import { toast } from 'react-toastify'
 import { PinkOwlMascot } from '@shared/mascot'
-import EditPanel from '@/components/EditPanel'
 import NodePanel from '@/components/NodePanel'
 import RoadmapGraph from '@/components/RoadmapGraph'
 import ShareDialog from '@/components/ShareDialog'
-import { Sparkles } from 'lucide-react'
 import { ChevronLeft, Download, Share } from '@/components/icons'
 import { seg, ws } from '@/lib/api'
 import { changeSummary, changedIds } from '@/lib/roadmap-edit'
@@ -16,8 +14,8 @@ import { communityUrl, sessionIdFromCode } from '@/lib/workspace'
 import { useWorkspace } from '@/lib/workspace-context'
 
 // A safety ceiling shared with the server, not a size the plan is expected to reach.
-const MAX_NODES = 200
-const MAX_DEPTH = 2
+const MAX_NODES = 300
+const MAX_DEPTH = 5
 
 /** 0 for a main node, 1 for its sub-node, 2 for a detail of that. */
 function depthOf(nodes, node) {
@@ -49,22 +47,40 @@ export default function RoadmapPage() {
   const [selectedId, setSelectedId] = useState(null)
   const [sharing, setSharing] = useState(false)
   const [expanding, setExpanding] = useState(false)
+  const [expandWithWeb, setExpandWithWeb] = useState(true)
+  const [findingRefs, setFindingRefs] = useState(false)
   const [syncing, setSyncing] = useState(false)
-  const [editing, setEditing] = useState(false)
+  const [sidebarTab, setSidebarTab] = useState('details')
   const [editBusy, setEditBusy] = useState(false)
   const [undoing, setUndoing] = useState(false)
+  const [asking, setAsking] = useState(false)
+  const [rememberingIdx, setRememberingIdx] = useState(null)
+  const [myUsage, setMyUsage] = useState(null)
+  // Per-node Q&A threads inside the right sidebar ("__plan__" when no node selected),
+  // restored from `roadmap.node_chats` persisted per user in MariaDB.
+  const [askThreads, setAskThreads] = useState(() => ({}))
   // Nodes the last AI edit added or changed, outlined on the map until the next action.
   const [changed, setChanged] = useState(() => new Set())
+
+  const refreshMyUsage = () => {
+    ws('community/me/usage?days=30&limit=10')
+      .then(setMyUsage)
+      .catch(() => {})
+  }
 
   useEffect(() => {
     if (!isReady || !query.id) return
     setRoadmap(null)
     setError(null)
     ws(`community/roadmaps/mine/${seg(sessionIdFromCode(query.id))}`)
-      .then(setRoadmap)
+      .then((data) => {
+        setRoadmap(data)
+        setAskThreads(data?.node_chats && typeof data.node_chats === 'object' ? data.node_chats : {})
+      })
       .catch((err) => {
         if (!err?.redirected) setError(err?.message || 'เปิด Roadmap ไม่สำเร็จ')
       })
+    refreshMyUsage()
   }, [isReady, query.id])
 
   const nodes = roadmap?.nodes || []
@@ -78,13 +94,22 @@ export default function RoadmapPage() {
 
   const expandCost = Number(costs.roadmap_expand ?? 2)
   const editCost = Number(costs.roadmap_edit ?? 3)
+  const askCost = Number(costs.rag_question ?? 1)
+  const threadKey = selected ? String(selected.id) : '__plan__'
+  const currentMessages = askThreads[threadKey] || []
+  const askBlocked =
+    !exempt && balance < askCost
+      ? `ขาดอีก ${askCost - balance} แต้ม`
+      : editBusy || undoing
+        ? 'รอให้การแก้ด้วย AI เสร็จก่อน'
+        : null
   let expandBlocked = null
   if (selected) {
-    if (depthOf(nodes, selected) >= MAX_DEPTH) expandBlocked = 'หัวข้อนี้อยู่ชั้นลึกสุดแล้ว (ขยายได้ 2 ชั้นจากหัวข้อหลัก)'
+    if (depthOf(nodes, selected) >= MAX_DEPTH) expandBlocked = `หัวข้อนี้อยู่ชั้นลึกสุดแล้ว (ขยายได้ ${MAX_DEPTH} ชั้นจากหัวข้อหลัก)`
     else if (nodes.length >= MAX_NODES) expandBlocked = `Roadmap นี้มีครบ ${MAX_NODES} หัวข้อแล้ว`
     else if (!exempt && balance < expandCost) expandBlocked = `ขาดอีก ${expandCost - balance} แต้ม`
     // One change at a time: an expansion saved during an AI edit would be lost.
-    else if (editBusy || undoing) expandBlocked = 'รอให้การแก้ด้วย AI เสร็จก่อน'
+    else if (editBusy || undoing || findingRefs) expandBlocked = 'รอให้การทำงานของ AI เสร็จก่อน'
   }
 
   const expand = async () => {
@@ -92,7 +117,7 @@ export default function RoadmapPage() {
     try {
       const result = await ws(`community/roadmaps/mine/${seg(roadmap.id)}/expand`, {
         method: 'POST',
-        json: { node_id: selected.id },
+        json: { node_id: selected.id, include_web: expandWithWeb },
       })
       setRoadmap(result)
       setChanged(new Set(result.added.map(String)))
@@ -105,9 +130,119 @@ export default function RoadmapPage() {
     }
   }
 
+  const findReferences = async () => {
+    if (!selected) return
+    setFindingRefs(true)
+    try {
+      const result = await ws(`community/roadmaps/mine/${seg(roadmap.id)}/references`, {
+        method: 'POST',
+        json: { node_id: selected.id, include_web: true, enrich_description: true },
+      })
+      setRoadmap(result)
+      const count = (result.added_sources || []).length
+      if (count > 0) {
+        toast.success(`พบแหล่งอ้างอิงเพิ่ม ${count} รายการแล้ว`)
+      } else if (result.web_available === false) {
+        toast.info('โมเดลที่ตั้งค่าไว้ยังไม่รองรับการค้นเว็บ')
+      } else {
+        toast.info('ยังไม่มีแหล่งอ้างอิงใหม่เพิ่มเติมสำหรับหัวข้อนี้')
+      }
+    } catch (err) {
+      toast.error(err?.message || 'ค้นหาแหล่งอ้างอิงเพิ่มไม่สำเร็จ')
+    } finally {
+      setFindingRefs(false)
+    }
+  }
+
   const select = (id) => {
     setSelectedId(id)
     setChanged(new Set())
+    // Keep the user in Ask AI if they are already chatting; switch from Edit back to Details on node click.
+    if (sidebarTab === 'edit') setSidebarTab('details')
+  }
+
+  const askNodeAi = async (question, webMode = 'auto') => {
+    const key = selected ? String(selected.id) : '__plan__'
+    const prev = askThreads[key] || []
+    const historyPayload = prev.slice(-6).map((m) => ({ role: m.role, content: m.content }))
+    setAskThreads((curr) => ({
+      ...curr,
+      [key]: [...(curr[key] || []), { role: 'user', content: question }],
+    }))
+    setAsking(true)
+    try {
+      const res = await ws(`community/roadmaps/mine/${seg(roadmap.id)}/ask`, {
+        method: 'POST',
+        json: {
+          question,
+          node_id: selected ? selected.id : null,
+          web: webMode,
+          history: historyPayload,
+        },
+      })
+      setAskThreads((curr) => ({
+        ...curr,
+        [key]: [
+          ...(curr[key] || []),
+          {
+            role: 'assistant',
+            content: res.answer,
+            citations: res.citations || [],
+            web_sources: res.web_sources || [],
+            cached: Boolean(res.cached),
+            charged: res.charged ?? 0,
+            usage: res.usage || null,
+          },
+        ],
+      }))
+    } catch (err) {
+      toast.error(err?.message || 'ถาม AI ไม่สำเร็จ')
+      // Remove the optimistic user bubble if the request failed so the user can retry cleanly
+      setAskThreads((curr) => ({
+        ...curr,
+        [key]: (curr[key] || []).slice(0, -1),
+      }))
+    } finally {
+      refresh().catch(() => {})
+      refreshMyUsage()
+      setAsking(false)
+    }
+  }
+
+  const rememberAskAnswer = async (msgIndex) => {
+    const key = selected ? String(selected.id) : '__plan__'
+    const thread = askThreads[key] || []
+    const msg = thread[msgIndex]
+    if (!msg || msg.role !== 'assistant' || msg.remembered) return
+    // Pair with the preceding user question in this thread
+    let questionText = selected ? selected.label : roadmap?.title || 'คำถามจาก Roadmap'
+    for (let i = msgIndex - 1; i >= 0; i -= 1) {
+      if (thread[i]?.role === 'user' && thread[i]?.content) {
+        questionText = thread[i].content
+        break
+      }
+    }
+    setRememberingIdx(msgIndex)
+    try {
+      await ws(`community/roadmaps/mine/${seg(roadmap.id)}/ask/remember`, {
+        method: 'POST',
+        json: {
+          node_id: selected ? selected.id : null,
+          question: questionText,
+          answer: msg.content,
+          target: 'personal',
+        },
+      })
+      setAskThreads((curr) => ({
+        ...curr,
+        [key]: (curr[key] || []).map((item, i) => (i === msgIndex ? { ...item, remembered: true } : item)),
+      }))
+      toast.success('จำคำตอบไว้ในคลังส่วนตัวแล้ว ครั้งหน้าถามเรื่องคล้ายกันจะดึงมาใช้ต่อได้ทันที')
+    } catch (err) {
+      toast.error(err?.message || 'บันทึกคำตอบไม่สำเร็จ')
+    } finally {
+      setRememberingIdx(null)
+    }
   }
 
   const editWithAi = async (instruction) => {
@@ -233,16 +368,6 @@ export default function RoadmapPage() {
           </div>
         </div>
         <div className="viewer-actions">
-          <button
-            type="button"
-            className={`btn ${editing ? 'btn-outline-accent' : ''}`}
-            onClick={() => setEditing((open) => !open)}
-            aria-expanded={editing}
-            aria-controls="edit-panel"
-          >
-            <Sparkles aria-hidden="true" />
-            สั่งแก้ด้วย AI
-          </button>
           <button type="button" className="btn" onClick={download}>
             <Download />
             ดาวน์โหลด PNG
@@ -274,23 +399,6 @@ export default function RoadmapPage() {
         </div>
       </div>
 
-      {editing && (
-        <div id="edit-panel">
-          <EditPanel
-            cost={editCost}
-            exempt={exempt}
-            balance={balance}
-            busy={editBusy}
-            canUndo={Boolean(roadmap.can_undo)}
-            undoing={undoing}
-            lockedReason={expanding ? 'รอให้การขยายหัวข้อเสร็จก่อน' : null}
-            onSubmit={editWithAi}
-            onUndo={undoEdit}
-            onClose={() => setEditing(false)}
-          />
-        </div>
-      )}
-
       <div className="viewer-body">
         <RoadmapGraph ref={graphRef} nodes={nodes} selectedId={selectedId} changedIds={changed} onSelect={select} />
         <NodePanel
@@ -298,7 +406,44 @@ export default function RoadmapPage() {
           node={selected}
           mainIndex={mainIndex}
           childCount={childCount}
-          expand={{ cost: expandCost, exempt, busy: expanding, disabledReason: expandBlocked, onExpand: expand }}
+          activeTab={sidebarTab}
+          onTabChange={setSidebarTab}
+          expand={{
+            cost: expandCost,
+            exempt,
+            busy: expanding,
+            disabledReason: expandBlocked,
+            includeWeb: expandWithWeb,
+            onToggleWeb: setExpandWithWeb,
+            onExpand: expand,
+          }}
+          references={{
+            busy: findingRefs,
+            disabledReason: editBusy || undoing || expanding ? 'รอให้การทำงานของ AI เสร็จก่อน' : null,
+            onFind: findReferences,
+          }}
+          ask={{
+            cost: askCost,
+            exempt,
+            busy: asking,
+            disabledReason: askBlocked,
+            messages: currentMessages,
+            myUsage,
+            rememberingIdx,
+            onAsk: askNodeAi,
+            onRemember: rememberAskAnswer,
+          }}
+          edit={{
+            cost: editCost,
+            exempt,
+            balance,
+            busy: editBusy,
+            canUndo: Boolean(roadmap.can_undo),
+            undoing,
+            lockedReason: expanding || asking ? 'รอให้การทำงานของ AI เสร็จก่อน' : null,
+            onSubmit: editWithAi,
+            onUndo: undoEdit,
+          }}
         />
       </div>
 

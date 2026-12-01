@@ -276,6 +276,210 @@ async def source_summaries(source_ids: Sequence[str], *, limit: int = 2) -> List
     return out
 
 
+_STRUCTURE_MARKERS: tuple[str, ...] = (
+    "แผนการศึกษา",
+    "ภาคการศึกษา",
+    "โครงสร้างหลักสูตร",
+    "ชั้นปีที่",
+    "ปีที่ 1",
+    "ปีที่ 2",
+    "ปีที่ 3",
+    "ปีที่ 4",
+    "ภาคฤดูร้อน",
+    "หน่วยกิต",
+    "อาชีพ",
+    "ชื่อปริญญา",
+    "สารบัญ",
+    "study plan",
+    "curriculum",
+    "semester",
+    "credit",
+    "chapter",
+    "บทที่",
+)
+
+
+def _score_bucket(text: str, query_terms: Sequence[str]) -> int:
+    low = text.lower()
+    score = 0
+    for marker in _STRUCTURE_MARKERS:
+        if marker in low:
+            score += 3
+    for term in query_terms:
+        if term in low:
+            score += 2
+    return score
+
+
+def chunk_full_text(
+    source_id: str,
+    title: str,
+    text: str,
+    *,
+    chunk_chars: int = 12_000,
+    max_chunks: int = 12,
+    query: str = "",
+) -> List[Dict[str, Any]]:
+    """
+    Split a source's ``full_text`` into large, section-preserving passages.
+
+    Long structured documents (such as a 260-page curriculum PDF) lose entire
+    years/semesters when reduced to top-6 vector chunks. When the document has
+    more buckets than ``max_chunks``, prioritises the intro bucket + buckets
+    matching structural markers (e.g. แผนการศึกษา, ปีที่ 1–4, ภาคการศึกษา,
+    หน่วยกิต) and query keywords, then fills remaining slots evenly across the
+    document in original reading order.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return []
+    chunk_chars = max(1000, int(chunk_chars))
+    max_chunks = max(1, int(max_chunks))
+
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", cleaned) if p.strip()]
+    buckets: List[str] = []
+    current: List[str] = []
+    current_len = 0
+
+    for para in paragraphs:
+        # Handle a single huge unbroken block (e.g. PDF extracted without blank lines)
+        if len(para) > chunk_chars:
+            if current:
+                buckets.append("\n\n".join(current))
+                current, current_len = [], 0
+            for start in range(0, len(para), chunk_chars):
+                piece = para[start : start + chunk_chars].strip()
+                if piece:
+                    buckets.append(piece)
+            continue
+
+        added = len(para) + (2 if current else 0)
+        if current and current_len + added > chunk_chars:
+            buckets.append("\n\n".join(current))
+            current, current_len = [para], len(para)
+        else:
+            current.append(para)
+            current_len += added
+
+    if current:
+        buckets.append("\n\n".join(current))
+
+    if len(buckets) > max_chunks:
+        query_terms = [t for t in re.findall(r"[a-zA-Z0-9\u0e00-\u0e7f]{2,}", str(query or "").lower())][:20]
+        picked: set[int] = {0}  # Always keep document intro / overview
+        # Reserve up to ~70% of slots for high-signal structural / query-relevant buckets
+        # (so e.g. Years 1-4 study plans in a 260-page curriculum are never skipped).
+        signal_budget = max(1, int(max_chunks * 0.7))
+        scored = [
+            (_score_bucket(b, query_terms), idx)
+            for idx, b in enumerate(buckets)
+            if idx != 0
+        ]
+        for score, idx in sorted(scored, key=lambda x: (-x[0], x[1])):
+            if len(picked) >= signal_budget or score <= 0:
+                break
+            picked.add(idx)
+
+        # Fill remaining slots evenly across the whole document for global coverage
+        remaining_slots = max_chunks - len(picked)
+        if remaining_slots > 0:
+            step = (len(buckets) - 1) / max(1, max_chunks - 1)
+            for i in range(max_chunks):
+                if len(picked) >= max_chunks:
+                    break
+                picked.add(round(i * step))
+            for idx in range(len(buckets)):
+                if len(picked) >= max_chunks:
+                    break
+                picked.add(idx)
+
+        buckets = [buckets[i] for i in sorted(picked)]
+
+    total = len(buckets)
+    base_title = str(title or "เอกสารในคลังความรู้").strip()
+    out: List[Dict[str, Any]] = []
+    for idx, content in enumerate(buckets, start=1):
+        label = f"{base_title} (ส่วนที่ {idx}/{total})" if total > 1 else base_title
+        out.append(
+            {
+                "id": str(source_id),
+                "title": label,
+                "matches": [content],
+                "content": content,
+                "similarity": None,
+                "kind": "full_text",
+            }
+        )
+    return out
+
+
+async def source_full_texts(
+    source_ids: Sequence[str],
+    *,
+    chunk_chars: int = 12_000,
+    max_chunks_per_source: int = 12,
+    max_total_chars: int = 160_000,
+    query: str = "",
+) -> List[Dict[str, Any]]:
+    """
+    Fetch ``full_text`` for the given sources from SurrealDB as structured passages.
+
+    Returns an empty list on missing/empty text or database failure so callers
+    can always fall back gracefully to standard chunk retrieval.
+    """
+    ids = [ensure_record_id(s) for s in dict.fromkeys(source_ids or []) if s]
+    if not ids:
+        return []
+    try:
+        rows = await repo_query(
+            "SELECT id, title, full_text FROM source WHERE id IN $ids",
+            {"ids": ids},
+        )
+    except Exception as exc:
+        logger.warning(f"scoped retrieval: full_text lookup failed: {exc}")
+        return []
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for row in rows or []:
+        if isinstance(row, dict) and row.get("id"):
+            by_id[str(row["id"])] = row
+
+    out: List[Dict[str, Any]] = []
+    used_chars = 0
+    for raw_id in dict.fromkeys(str(s) for s in (source_ids or []) if s):
+        row = by_id.get(raw_id)
+        if not row:
+            continue
+        full_text = str(row.get("full_text") or "").strip()
+        if not full_text:
+            continue
+        remaining = max_total_chars - used_chars
+        if remaining < 1000:
+            break
+        per_source_limit = max(1, min(max_chunks_per_source, remaining // max(1000, chunk_chars) + 1))
+        chunks = chunk_full_text(
+            raw_id,
+            str(row.get("title") or "เอกสารในคลังความรู้"),
+            full_text,
+            chunk_chars=chunk_chars,
+            max_chunks=per_source_limit,
+            query=query,
+        )
+        for chunk in chunks:
+            text_len = len(chunk["content"])
+            if used_chars + text_len > max_total_chars and out:
+                break
+            out.append(chunk)
+            used_chars += text_len
+    return out
+
+
+async def notebook_source_ids(notebook_ids: Sequence[str], *, limit: int = 5) -> List[str]:
+    """Return up to ``limit`` source IDs linked to ``notebook_ids``."""
+    linked = await notebook_record_ids(notebook_ids)
+    return [str(s) for s in linked.get("sources") or []][: max(0, int(limit))]
+
+
 async def vector_search_in_notebook(
     keyword: str,
     notebook_id: str,

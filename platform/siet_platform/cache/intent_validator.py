@@ -37,13 +37,25 @@ def _parse_json_object(text: str) -> dict[str, Any]:
 
 
 async def _invoke_json_model(prompt: str, model_id: str) -> dict[str, Any]:
+    from siet_platform import usage
+
     model = await model_manager.get_model(model_id)
     if model is None:
         raise ValueError(f"Intent-validation model '{model_id}' is unavailable")
     # ModelManager returns Esperanto model wrappers; graph code consumes their
     # LangChain adapter. Accept a native LangChain model too for compatibility.
     langchain_model = model.to_langchain() if hasattr(model, "to_langchain") else model
-    response = await langchain_model.ainvoke(prompt)
+    with usage.Timer() as t:
+        response = await langchain_model.ainvoke(prompt)
+    tokens = usage.chat_usage_from_message(response)
+    await usage.record(
+        kind=usage.KIND_CHAT,
+        model=getattr(model, "model_name", None) or getattr(langchain_model, "model", None) or model_id,
+        provider=getattr(model, "provider", None),
+        latency_ms=t.ms,
+        feature="cache_verify",
+        **tokens,
+    )
     return _parse_json_object(extract_text_content(response.content))
 
 
@@ -143,6 +155,84 @@ New entities (if known): {json.dumps(new_entities or {}, ensure_ascii=False, sor
         return None
     except Exception as exc:
         logger.warning(f"Intent validation failed safely: {exc}")
+        if cb.state.value != "half_open":
+            await cb.record_failure()
+        return None
+    finally:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        cache_metrics.record_intent_validation(passed, latency_ms)
+
+
+async def validate_cross_user_reuse(
+    *,
+    new_question: str,
+    cached_question: str,
+    cached_answer: str,
+    model_id: str = "",
+) -> Optional[bool]:
+    """
+    Verify with an LLM before reusing another user's cached answer/roadmap.
+
+    Checks BOTH the original question AND the cached answer content against the
+    new user's question so stale, incomplete, wrong-scope, or user-specific
+    responses are never served across users.
+
+    Returns ``True`` (safe and complete to reuse), ``False`` (generate fresh),
+    or ``None`` on timeout/error (fail-safe: caller generates fresh).
+    """
+    if not ANSWER_CACHE_INTENT_VALIDATOR_ENABLED:
+        return None
+
+    cb = _get_circuit_breaker()
+    import asyncio
+
+    asyncio.create_task(cb._check_transition())
+    if cb.is_open():
+        logger.debug("Cross-user cache verify blocked: circuit OPEN")
+        cache_metrics.record_intent_validation(False, 0)
+        return None
+
+    if not model_id or not (cached_question or "").strip() or not (cached_answer or "").strip():
+        return None
+
+    prompt = f"""You are a strict cache verification judge. Another user previously received the cached answer below.
+Decide whether this cached answer can safely and accurately answer the NEW user's question WITHOUT running a new search.
+
+Return JSON only: {{"reusable": true, "reason": "short"}} or {{"reusable": false, "reason": "short"}}.
+Return false if:
+- The new question asks for a different course code, year, semester, topic, or detail that the cached answer does not cover.
+- The cached answer contains user-specific assumptions (e.g. personal grades, private files, personal schedule) or appears incomplete for the new question.
+- Any number, date, negation, or scope differs.
+
+Previous user's question: {cached_question[:600]}
+Cached answer preview: {cached_answer[:1800]}
+
+New user's question: {new_question[:600]}
+"""
+    started = time.perf_counter()
+    passed = False
+    try:
+        result = await asyncio.wait_for(
+            _invoke_json_model(prompt, model_id),
+            timeout=max(ANSWER_CACHE_INTENT_TIMEOUT_MS, 2500) / 1000,
+        )
+        value = result.get("reusable")
+        if not isinstance(value, bool):
+            raise ValueError("Verifier did not return a boolean reusable")
+        passed = value
+        if cb.is_closed():
+            await cb.record_success()
+        logger.info(
+            f"Cross-user cache verify verdict={passed} reason={str(result.get('reason') or '')[:80]!r}"
+        )
+        return passed
+    except asyncio.TimeoutError:
+        logger.warning("Cross-user cache verify timed out; generating fresh answer")
+        if cb.state.value != "half_open":
+            await cb.record_failure()
+        return None
+    except Exception as exc:
+        logger.warning(f"Cross-user cache verify failed safely: {exc}")
         if cb.state.value != "half_open":
             await cb.record_failure()
         return None

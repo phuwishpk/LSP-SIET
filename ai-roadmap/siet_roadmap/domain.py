@@ -66,8 +66,8 @@ class RoadmapSession(ObjectModel):
     @field_validator("node_count")
     @classmethod
     def node_count_must_be_in_range(cls, value: int) -> int:
-        if value < 3 or value > 50:
-            raise InvalidInputError("Node count must be between 3 and 50")
+        if value < 3 or value > 300:
+            raise InvalidInputError("Node count must be between 3 and 300")
         return value
 
     @field_validator("owner_id")

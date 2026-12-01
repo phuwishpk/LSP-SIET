@@ -35,7 +35,7 @@ from sqlalchemy.exc import IntegrityError
 
 from siet_platform.auth_jwt import get_current_user
 from siet_community import moderation
-from siet_platform import audit, library, notifications as inbox, points, ratelimit, throttle
+from siet_platform import audit, library, notifications as inbox, points, ratelimit, throttle, usage
 from siet_community import repository as repo
 from siet_platform.cache.service import cache_service
 from siet_core.config import DATA_FOLDER
@@ -260,7 +260,7 @@ class StudyRoadmapBody(BaseModel):
     description: str = Field(..., min_length=1, max_length=2000)
     title: Optional[str] = Field(default=None, max_length=200)
     # None = the model decides how big the plan is.
-    node_count: Optional[int] = Field(default=None, ge=3, le=200)
+    node_count: Optional[int] = Field(default=None, ge=3, le=300)
     language: str = "th"
     # Same knowledge picker as POST /ask, plus "none": no library, only the web
     # (per ``web``) and the model's own knowledge.
@@ -327,6 +327,22 @@ async def wallet(
         "rules": points.rules_summary(),
         "history": await points.history(uid, limit),
         "stats": await repo.user_stats(uid),
+    }
+
+
+@router.get("/me/usage")
+async def my_token_usage(
+    days: int = Query(default=30, ge=1, le=365),
+    limit: int = Query(default=30, ge=1, le=100),
+    user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Per-user token consumption, cost estimate, cache-hit savings, and recent question ledger."""
+    uid = _uid(user)
+    summary = await usage.get_user_token_summary(uid, days=days, limit=limit)
+    return {
+        **summary,
+        "balance": await points.get_balance(uid),
+        "exempt": user.is_points_exempt,
     }
 
 
@@ -1508,6 +1524,9 @@ async def _roadmap_detail(session: RoadmapSession, shared: Dict[str, int]) -> Di
         post = await repo.get_post_raw(post_id)
         copy = ((post or {}).get("embed_snapshot") or {}).get("nodes") or []
         outdated = roadmap_plan.graph_fingerprint(copy) != roadmap_plan.graph_fingerprint(session.nodes or [])
+    node_chats: Dict[str, List[Dict[str, Any]]] = {}
+    if str(session.owner_id).isdigit():
+        node_chats = await repo.list_roadmap_node_messages(int(session.owner_id), str(session.id or ""))
     return {
         **_roadmap_summary(session, shared),
         "nodes": session.nodes or [],
@@ -1515,11 +1534,37 @@ async def _roadmap_detail(session: RoadmapSession, shared: Dict[str, int]) -> Di
         "settings": session.settings,
         "post_outdated": outdated,
         "can_undo": await roadmap_edit.can_undo(session),
+        "node_chats": node_chats,
     }
 
 
 class RoadmapExpandBody(BaseModel):
     node_id: str = Field(..., min_length=1, max_length=64)
+    # Optional override: True searches the web for references & facts on the new
+    # sub-nodes even if the roadmap was originally created with web="off".
+    include_web: Optional[bool] = None
+
+
+class RoadmapReferencesBody(BaseModel):
+    node_id: str = Field(..., min_length=1, max_length=64)
+    include_web: bool = True
+    enrich_description: bool = True
+
+
+class RoadmapAskBody(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    node_id: Optional[str] = Field(default=None, max_length=64)
+    web: Literal["auto", "always", "off"] = "auto"
+    history: List[Dict[str, str]] = Field(default_factory=list, max_length=12)
+
+
+class RoadmapAskRememberBody(BaseModel):
+    """Save one helpful AI answer (from a roadmap node) into the user's personal memory."""
+
+    node_id: Optional[str] = Field(default=None, max_length=64)
+    question: str = Field(..., min_length=1, max_length=2000)
+    answer: str = Field(..., min_length=20, max_length=30000)
+    target: Literal["personal", "shared"] = "personal"
 
 
 class RoadmapEditBody(BaseModel):
@@ -1571,15 +1616,24 @@ async def expand_my_roadmap(
     except points.InsufficientPoints as exc:
         raise _insufficient(exc)
 
+    saved_web = (session.settings or {}).get("web") or "auto"
+    if body.include_web is True:
+        effective_web = "always" if saved_web == "always" else "auto"
+    elif body.include_web is False:
+        effective_web = "off"
+    else:
+        effective_web = saved_web
+
     try:
-        added = await roadmap_plan.expand_node(
-            session=session,
-            node_id=body.node_id,
-            notebook_ids=notebook_ids,
-            source_ids=source_ids,
-            web_mode=(session.settings or {}).get("web") or "auto",
-            files_only=_files_only(session.settings or {}),
-        )
+        with usage.track_request() as req_usage:
+            added = await roadmap_plan.expand_node(
+                session=session,
+                node_id=body.node_id,
+                notebook_ids=notebook_ids,
+                source_ids=source_ids,
+                web_mode=effective_web,
+                files_only=_files_only(session.settings or {}),
+            )
     except (InvalidInputError, ConfigurationError) as exc:
         await points.refund(charge, "roadmap expansion failed")
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1593,6 +1647,16 @@ async def expand_my_roadmap(
         await points.refund(charge, "roadmap expansion failed")
         raise _internal_error(exc, "roadmap expansion failed")
 
+    await usage.record_user_question_tokens(
+        user_id=uid,
+        feature="roadmap_expand",
+        question=f"expand:{body.node_id}",
+        req_usage=req_usage,
+        session_id=str(session.id or ""),
+        node_id=body.node_id,
+        points_charged=charge.amount if charge and charge.charged else 0,
+        cached=False,
+    )
     shared = await repo.roadmap_posts_for_author(uid, [str(session.id)])
     # A roadmap that is already in the feed shows the new sub-nodes right away:
     # readers follow the plan as it grows, no "update the post" step needed.
@@ -1605,6 +1669,186 @@ async def expand_my_roadmap(
         "synced_post_id": synced_post_id,
         "charged": charge.amount,
         "balance": await points.get_balance(uid),
+        "usage": req_usage,
+    }
+
+
+@router.post("/roadmaps/mine/{session_id}/references")
+async def find_node_references(
+    session_id: str, body: RoadmapReferencesBody, user: User = Depends(get_current_user)
+) -> Dict[str, Any]:
+    """Find and attach additional library + web reference sources for one node (free)."""
+    from siet_community import roadmap_plan
+
+    uid = _uid(user)
+    session = await _my_roadmap_or_404(session_id, user)
+    notebook_ids, source_ids = await _expansion_scope(user, session)
+    try:
+        with usage.track_request() as req_usage:
+            enriched = await roadmap_plan.enrich_node_references(
+                session=session,
+                node_id=body.node_id,
+                notebook_ids=notebook_ids,
+                source_ids=source_ids,
+                include_web=body.include_web,
+                enrich_description=body.enrich_description,
+                files_only=_files_only(session.settings or {}),
+            )
+    except (InvalidInputError, ConfigurationError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ExternalServiceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except (throttle.ProviderBusy, RateLimitError):
+        raise
+    except Exception as exc:
+        raise _internal_error(exc, "roadmap reference lookup failed")
+
+    await usage.record_user_question_tokens(
+        user_id=uid,
+        feature="roadmap_ref",
+        question=f"references:{body.node_id}",
+        req_usage=req_usage,
+        session_id=str(session.id or ""),
+        node_id=body.node_id,
+        points_charged=0,
+        cached=False,
+    )
+    shared, synced_post_id = await _sync_roadmap_post(uid, session)
+    return {
+        **await _roadmap_detail(session, shared),
+        "added_sources": enriched["added_sources"],
+        "web_available": enriched["web_available"],
+        "web_used": enriched["web_used"],
+        "synced_post_id": synced_post_id,
+        "usage": req_usage,
+    }
+
+
+@router.post("/roadmaps/mine/{session_id}/ask")
+async def ask_my_roadmap(
+    session_id: str, body: RoadmapAskBody, user: User = Depends(get_current_user)
+) -> Dict[str, Any]:
+    """Ask AI directly about a specific node (or whole roadmap) grounded in its sources."""
+    from siet_community import roadmap_plan
+
+    uid = _uid(user)
+    session = await _my_roadmap_or_404(session_id, user)
+    notebook_ids, source_ids = await _expansion_scope(user, session)
+    try:
+        charge = await points.charge(user, "rag_question", ref_type="roadmap_ask", ref_id=str(session.id))
+    except points.InsufficientPoints as exc:
+        raise _insufficient(exc)
+
+    try:
+        with usage.track_request() as req_usage:
+            result = await roadmap_plan.ask_node(
+                session=session,
+                owner_id=_owner(user),
+                question=body.question,
+                node_id=body.node_id,
+                notebook_ids=notebook_ids,
+                source_ids=source_ids,
+                web_mode=body.web,
+                history=body.history,
+                personal_notebook_id=str(getattr(user, "library_notebook_id", "") or "") or None,
+            )
+    except (InvalidInputError, ConfigurationError) as exc:
+        await points.refund(charge, "roadmap ask failed")
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ExternalServiceError as exc:
+        await points.refund(charge, "roadmap ask failed")
+        raise HTTPException(status_code=502, detail=str(exc))
+    except (throttle.ProviderBusy, RateLimitError):
+        await points.refund(charge, "roadmap ask failed")
+        raise
+    except Exception as exc:
+        await points.refund(charge, "roadmap ask failed")
+        raise _internal_error(exc, "roadmap ask failed")
+
+    # Charge the ask point on every successful answer (including verified cache hits).
+    charged_amount = charge.amount if charge and charge.charged else 0
+
+    await usage.record_user_question_tokens(
+        user_id=uid,
+        feature="roadmap_ask",
+        question=body.question,
+        req_usage=req_usage,
+        session_id=str(session.id or ""),
+        node_id=result.get("node_id"),
+        points_charged=charged_amount,
+        cached=bool(result.get("cached")),
+        cache_match=result.get("cache_match"),
+    )
+    await repo.save_roadmap_node_exchange(
+        user_id=uid,
+        session_id=str(session.id or ""),
+        node_id=result.get("node_id"),
+        question=body.question,
+        answer=result["answer"],
+        meta={
+            "citations": result.get("citations") or [],
+            "web_sources": result.get("web_sources") or [],
+            "cached": bool(result.get("cached")),
+            "charged": charged_amount,
+            "usage": req_usage,
+        },
+    )
+
+    return {
+        "answer": result["answer"],
+        "citations": result.get("citations") or [],
+        "web_sources": result.get("web_sources") or [],
+        "web_used": bool(result.get("web_used")),
+        "coverage": result.get("coverage") or "full",
+        "cached": bool(result.get("cached")),
+        "cache_match": result.get("cache_match"),
+        "node_id": result.get("node_id"),
+        "node_label": result.get("node_label"),
+        "charged": charged_amount,
+        "balance": await points.get_balance(uid),
+        "usage": req_usage,
+    }
+
+
+@router.post("/roadmaps/mine/{session_id}/ask/remember")
+async def remember_roadmap_answer(
+    session_id: str, body: RoadmapAskRememberBody, user: User = Depends(get_current_user)
+) -> Dict[str, Any]:
+    """
+    Save an AI answer from a roadmap Q&A into the user's own personal knowledge
+    notebook (with embedding) so THAT user's future questions in KMITL RAG AI or
+    AI Roadmap can retrieve and reuse it in context.
+    """
+    from siet_platform import knowledge_memory
+
+    session = await _my_roadmap_or_404(session_id, user)
+    nodes = list(session.nodes or [])
+    target_node = next((n for n in nodes if str(n.get("id")) == str(body.node_id)), None) if body.node_id else None
+    label = str(target_node.get("label") or "") if target_node else str(session.title or "Roadmap")
+
+    if body.target == "shared":
+        notebook_ids, source_ids = await _expansion_scope(user, session)
+        allow_personal = False
+    else:
+        personal_nb = await library.ensure_personal_notebook(user)
+        notebook_ids, source_ids = [personal_nb], None
+        allow_personal = True
+
+    saved = await knowledge_memory.remember_knowledge(
+        title=f"{label}: {body.question[:80]}",
+        content=f"# {session.title} — {label}\n\n**คำถาม:** {body.question}\n\n{body.answer}",
+        notebook_ids=notebook_ids,
+        source_ids=source_ids,
+        kind="user_saved_answer",
+        allow_personal=allow_personal,
+        personal_notebook_id=str(getattr(user, "library_notebook_id", "") or "") or None,
+    )
+    if not saved.get("stored"):
+        raise HTTPException(status_code=400, detail="ไม่สามารถบันทึกคำตอบลงคลังความรู้ได้")
+    return {
+        "stored": True,
+        "note_ids": saved.get("note_ids", []),
+        "target": body.target,
     }
 
 
@@ -1633,14 +1877,15 @@ async def edit_my_roadmap(
         raise _insufficient(exc)
 
     try:
-        changes = await roadmap_edit.edit_roadmap(
-            session=session,
-            instruction=body.instruction,
-            notebook_ids=notebook_ids,
-            source_ids=source_ids,
-            web_mode=(session.settings or {}).get("web") or "auto",
-            files_only=_files_only(session.settings or {}),
-        )
+        with usage.track_request() as req_usage:
+            changes = await roadmap_edit.edit_roadmap(
+                session=session,
+                instruction=body.instruction,
+                notebook_ids=notebook_ids,
+                source_ids=source_ids,
+                web_mode=(session.settings or {}).get("web") or "auto",
+                files_only=_files_only(session.settings or {}),
+            )
     except (InvalidInputError, ConfigurationError) as exc:
         await points.refund(charge, "roadmap edit failed")
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1654,6 +1899,15 @@ async def edit_my_roadmap(
         await points.refund(charge, "roadmap edit failed")
         raise _internal_error(exc, "roadmap edit failed")
 
+    await usage.record_user_question_tokens(
+        user_id=uid,
+        feature="roadmap_edit",
+        question=body.instruction,
+        req_usage=req_usage,
+        session_id=str(session.id or ""),
+        points_charged=charge.amount if charge and charge.charged else 0,
+        cached=False,
+    )
     shared, synced_post_id = await _sync_roadmap_post(uid, session)
     return {
         **await _roadmap_detail(session, shared),
@@ -1662,6 +1916,7 @@ async def edit_my_roadmap(
         "synced_post_id": synced_post_id,
         "charged": charge.amount,
         "balance": await points.get_balance(uid),
+        "usage": req_usage,
     }
 
 
@@ -2436,32 +2691,33 @@ async def study_roadmap(
 
     report: Dict[str, Any] = {}
     try:
-        session = await roadmap_plan.generate_plan(
-            owner_id=_owner(user),
-            description=body.description,
-            title=body.title,
-            language=body.language,
-            node_count=body.node_count,
-            notebook_ids=notebook_ids,
-            source_ids=source_ids,
-            web_mode=body.web,
-            scope_label=label,
-            preferences=body.preferences(),
-            files_only=_files_only(body),
-            # Kept with the roadmap so "expand" can reuse the same sources.
-            settings={
-                "scope": body.scope,
-                "course_id": body.course_id,
-                "document_ids": body.document_ids,
-                "notebook_ids": body.notebook_ids,
-                "source_ids": body.source_ids,
-                "course_ids": body.course_ids,
-                "include_personal": body.include_personal,
-                "web": body.web,
-                "preferences": body.preferences(),
-            },
-            report=report,
-        )
+        with usage.track_request() as req_usage:
+            session = await roadmap_plan.generate_plan(
+                owner_id=_owner(user),
+                description=body.description,
+                title=body.title,
+                language=body.language,
+                node_count=body.node_count,
+                notebook_ids=notebook_ids,
+                source_ids=source_ids,
+                web_mode=body.web,
+                scope_label=label,
+                preferences=body.preferences(),
+                files_only=_files_only(body),
+                # Kept with the roadmap so "expand" can reuse the same sources.
+                settings={
+                    "scope": body.scope,
+                    "course_id": body.course_id,
+                    "document_ids": body.document_ids,
+                    "notebook_ids": body.notebook_ids,
+                    "source_ids": body.source_ids,
+                    "course_ids": body.course_ids,
+                    "include_personal": body.include_personal,
+                    "web": body.web,
+                    "preferences": body.preferences(),
+                },
+                report=report,
+            )
     except (InvalidInputError, ConfigurationError) as exc:
         await points.refund(charge, "roadmap generation failed")
         raise HTTPException(status_code=400, detail=str(exc))
@@ -2475,11 +2731,24 @@ async def study_roadmap(
         await points.refund(charge, "roadmap generation failed")
         raise _internal_error(exc, "study roadmap failed")
 
-    if report.get("cached"):
+    is_cached = bool(report.get("cached"))
+    if is_cached:
         await points.refund(charge, "cached roadmap – no compute cost")
+        charged_amount = 0
     else:
         await points.set_charge_ref(charge, "roadmap_session", session.id or "")
+        charged_amount = charge.amount if charge and charge.charged else 0
 
+    await usage.record_user_question_tokens(
+        user_id=uid,
+        feature="roadmap",
+        question=body.description,
+        req_usage=req_usage,
+        session_id=str(session.id or ""),
+        points_charged=charged_amount,
+        cached=is_cached,
+        cache_match=report.get("cache_match"),
+    )
     grounding_info = session.grounding or {}
     return {
         "session_id": session.id,
@@ -2489,7 +2758,8 @@ async def study_roadmap(
         "scope_label": label,
         "grounded": bool(grounding_info.get("library")),
         "grounding": grounding_info,
-        "cached": bool(report.get("cached")),
-        "charged": 0 if report.get("cached") else charge.amount,
+        "cached": is_cached,
+        "charged": charged_amount,
         "balance": await points.get_balance(uid),
+        "usage": req_usage,
     }

@@ -15,14 +15,14 @@ from pydantic import BaseModel, Field
 
 from kmitl_rag import answer_reuse
 from kmitl_rag import history as repo
-from kmitl_rag.ask import _HEADINGS, answer_cache_key, quick_ask, web_step
+from kmitl_rag.ask import ANSWER_CACHE_TTL, _HEADINGS, answer_cache_key, quick_ask, web_step
 from siet_core.exceptions import (
     ConfigurationError,
     ExternalServiceError,
     InvalidInputError,
     RateLimitError,
 )
-from siet_platform import library, points, throttle
+from siet_platform import knowledge_memory, library, points, throttle, usage
 from siet_platform.auth_jwt import get_current_user
 from siet_platform.http import (
     _guard_spam,
@@ -55,6 +55,9 @@ class AskBody(BaseModel):
     # Google Search grounding: "auto" = only when the library does not cover the
     # question, "always" = also to support the answer, "off" = library only.
     web: Literal["auto", "always", "off"] = "auto"
+    # Answer depth: "deep" (NotebookLM-style full-document reading & comprehensive
+    # synthesis) or "standard" (concise quick-ask).
+    detail: Literal["standard", "deep"] = "deep"
     # Stored chat history: append to this conversation (must be the caller's);
     # omitted = a new conversation titled after the question.
     conversation_id: Optional[str] = Field(default=None, max_length=64)
@@ -65,6 +68,21 @@ class AskWebBody(BaseModel):
 
     conversation_id: str = Field(..., max_length=64)
     message_id: int = Field(..., ge=1)
+
+
+class RememberKnowledgeBody(BaseModel):
+    """Feed additional information for the agent to read, structure, and store in memory."""
+
+    content: str = Field(..., min_length=20, max_length=50000)
+    title: Optional[str] = Field(default=None, max_length=200)
+    question: Optional[str] = Field(default=None, max_length=500)
+    language: str = "th"
+    summarize: bool = True
+    scope: Literal["auto", "course", "personal", "document", "notebook"] = "auto"
+    course_id: Optional[int] = None
+    document_ids: List[int] = Field(default_factory=list)
+    notebook_ids: List[str] = Field(default_factory=list, max_length=20)
+    source_ids: List[str] = Field(default_factory=list, max_length=20)
 
 
 class RenameConversationBody(BaseModel):
@@ -119,6 +137,9 @@ async def _store_exchange(
     credits_left: Optional[int],
     cached: bool = False,
     cache_match: Optional[str] = None,
+    notebook_ids: Optional[List[str]] = None,
+    source_ids: Optional[List[str]] = None,
+    req_usage: Optional[Dict[str, Any]] = None,
 ) -> tuple[Optional[str], Optional[int]]:
     """
     Append the question and answer to the caller's chat history.
@@ -159,6 +180,9 @@ async def _store_exchange(
                         "web_offer": bool(result.get("web_offer")),
                         "missing": result.get("missing") or "",
                         "language": body.language,
+                        **({"notebook_ids": list(notebook_ids)} if notebook_ids else {}),
+                        **({"source_ids": list(source_ids)} if source_ids else {}),
+                        **({"usage": req_usage} if req_usage else {}),
                     },
                 },
             ],
@@ -290,11 +314,17 @@ async def ask(body: AskBody, user: User = Depends(get_current_user)) -> Dict[str
 
     # Single questions (no conversation context) reuse the answer to the same or a
     # similar question asked in the same scope with the same content (answer_reuse);
-    # a reused answer costs no provider call and no points.
+    # a reused answer avoids full RAG search while still charging the ask point.
     cache_key: Optional[str] = None
     cached_result: Optional[Dict[str, Any]] = None
     cache_match: Optional[str] = None
     reuse_key: Optional[str] = None
+    shared_reuse_key: Optional[str] = None
+    nb_category_keys: List[tuple[str, str]] = []
+    personal_nb = str(getattr(user, "library_notebook_id", "") or "") or None
+    shared_only_nbs = [
+        nb for nb in (notebook_ids or []) if nb and (not personal_nb or nb != personal_nb)
+    ]
     validator_model = ""
     if not session:
         cache_key = answer_cache_key(
@@ -305,6 +335,7 @@ async def ask(body: AskBody, user: User = Depends(get_current_user)) -> Dict[str
             web=body.web,
             language=body.language,
             model_id=body.model_id,
+            detail=body.detail,
         )
         reuse_key = await answer_reuse.scope_key(
             notebook_ids=notebook_ids,
@@ -313,80 +344,234 @@ async def ask(body: AskBody, user: User = Depends(get_current_user)) -> Dict[str
             web=body.web,
             language=body.language,
             model_id=body.model_id,
+            detail=body.detail,
         )
-        validator_model = body.model_id or await answer_reuse.default_model_id() or ""
-        hit = await answer_reuse.lookup(body.question, reuse_key, body.language, validator_model)
-        if hit:
-            cached_result, cache_match = hit
-
-    leader: Optional["asyncio.Future[Optional[Dict[str, Any]]]"] = None
-    if cache_key and cached_result is None:
-        pending = _INFLIGHT.get(cache_key)
-        if pending is not None:
-            # shield: a follower that disconnects must not cancel the leader's call
-            followed = await asyncio.shield(pending)
-            if isinstance(followed, dict) and "answer" in followed:
-                cached_result, cache_match = followed, "exact"
-        if cached_result is None:
-            leader = asyncio.get_running_loop().create_future()
-            _INFLIGHT[cache_key] = leader
-
-    try:
-        if cached_result is not None:
-            result = cached_result
-        else:
-            result = await quick_ask(
-                owner_id=_owner(user),
-                question=body.question,
-                history=history,
+        # Build two cross-user sharing tiers for shared sources:
+        # 1) shared_reuse_key: all readable shared notebooks combined (excluding personal_nb)
+        # 2) nb_category_keys: one category bucket per individual shared notebook so
+        #    questions asked from "auto", "notebook", or "document" reuse verified answers
+        #    within each shared notebook without leaking other notebooks or private files.
+        seen_keys = {reuse_key}
+        if shared_only_nbs and (
+            (body.scope == "auto" and personal_nb and personal_nb in (notebook_ids or []))
+            or source_ids is not None
+        ):
+            cand_shared = await answer_reuse.scope_key(
+                notebook_ids=shared_only_nbs,
+                source_ids=None,
+                allow_global_fallback=allow_fallback,
+                web=body.web,
                 language=body.language,
                 model_id=body.model_id,
-                notebook_ids=notebook_ids or None,
-                scope_label=scope_label,
-                allow_global_fallback=allow_fallback,
-                source_ids=source_ids,
-                web=body.web,
+                detail=body.detail,
             )
-    except (ConfigurationError, InvalidInputError) as exc:
-        await points.refund(charge, "ask failed")
-        if credits_after is not None:
-            await repo.release_rag_credit(session_id or "")
-        raise HTTPException(status_code=400, detail=str(exc))
-    except ExternalServiceError as exc:
-        await points.refund(charge, "ask failed")
-        if credits_after is not None:
-            await repo.release_rag_credit(session_id or "")
-        raise HTTPException(status_code=502, detail=str(exc))
-    except (throttle.ProviderBusy, RateLimitError):
-        # Queue full / provider rate limit: the global handlers answer 503 / 429
-        # with Retry-After; the student keeps the point.
-        await points.refund(charge, "ask throttled")
-        if credits_after is not None:
-            await repo.release_rag_credit(session_id or "")
-        raise
-    except Exception as exc:
-        await points.refund(charge, "ask failed")
-        if credits_after is not None:
-            await repo.release_rag_credit(session_id or "")
-        raise _internal_error(exc, "quick ask failed")
-    finally:
-        if leader is not None:
-            _INFLIGHT.pop(cache_key or "", None)
-            if not leader.done():
-                # None = "ask on your own": the leader failed or was cancelled
-                leader.set_result(result if "result" in locals() else None)
+            if cand_shared not in seen_keys:
+                shared_reuse_key = cand_shared
+                seen_keys.add(cand_shared)
+        if shared_only_nbs and (len(shared_only_nbs) > 1 or source_ids is not None):
+            for nb in shared_only_nbs[:10]:
+                cat_key = await answer_reuse.notebook_category_key(
+                    notebook_id=nb,
+                    web=body.web,
+                    language=body.language,
+                    model_id=body.model_id,
+                    detail=body.detail,
+                )
+                if cat_key not in seen_keys:
+                    nb_category_keys.append((nb, cat_key))
+                    seen_keys.add(cat_key)
+        validator_model = body.model_id or await answer_reuse.default_model_id() or ""
 
-    if cached_result is not None:
-        await points.refund(charge, "cached answer – no compute cost")
-        charge = None
-    elif (
-        reuse_key
+    req_usage: Optional[Dict[str, Any]] = None
+    with usage.track_request() as req_usage:
+        with answer_reuse.cross_user_context(requester_id=_owner(user), verify_cross_user=True):
+            if not session and reuse_key:
+                hit = await answer_reuse.lookup(body.question, reuse_key, body.language, validator_model)
+                if not hit and shared_reuse_key:
+                    with answer_reuse.cross_user_context(
+                        requester_id=_owner(user),
+                        verify_cross_user=True,
+                        allowed_source_ids=source_ids,
+                        force_verify=bool(source_ids),
+                    ):
+                        hit = await answer_reuse.lookup(
+                            body.question, shared_reuse_key, body.language, validator_model
+                        )
+                if not hit and nb_category_keys:
+                    with answer_reuse.cross_user_context(
+                        requester_id=_owner(user),
+                        verify_cross_user=True,
+                        allowed_source_ids=source_ids,
+                        force_verify=bool(source_ids or len(shared_only_nbs) > 1),
+                    ):
+                        for _nb, cat_key in nb_category_keys:
+                            hit = await answer_reuse.lookup(
+                                body.question, cat_key, body.language, validator_model
+                            )
+                            if hit:
+                                break
+                if hit:
+                    cached_result, cache_match = hit
+
+            leader: Optional["asyncio.Future[Optional[Dict[str, Any]]]"] = None
+            if cache_key and cached_result is None:
+                pending = _INFLIGHT.get(cache_key)
+                if pending is not None:
+                    # shield: a follower that disconnects must not cancel the leader's call
+                    followed = await asyncio.shield(pending)
+                    if isinstance(followed, dict) and "answer" in followed:
+                        cached_result, cache_match = followed, "exact"
+                if cached_result is None:
+                    leader = asyncio.get_running_loop().create_future()
+                    _INFLIGHT[cache_key] = leader
+
+            try:
+                if cached_result is not None:
+                    result = cached_result
+                else:
+                    result = await quick_ask(
+                        owner_id=_owner(user),
+                        question=body.question,
+                        history=history,
+                        language=body.language,
+                        model_id=body.model_id,
+                        notebook_ids=notebook_ids or None,
+                        scope_label=scope_label,
+                        allow_global_fallback=allow_fallback,
+                        source_ids=source_ids,
+                        web=body.web,
+                        detail=body.detail,
+                    )
+            except (ConfigurationError, InvalidInputError) as exc:
+                await points.refund(charge, "ask failed")
+                if credits_after is not None:
+                    await repo.release_rag_credit(session_id or "")
+                raise HTTPException(status_code=400, detail=str(exc))
+            except ExternalServiceError as exc:
+                await points.refund(charge, "ask failed")
+                if credits_after is not None:
+                    await repo.release_rag_credit(session_id or "")
+                raise HTTPException(status_code=502, detail=str(exc))
+            except (throttle.ProviderBusy, RateLimitError):
+                # Queue full / provider rate limit: the global handlers answer 503 / 429
+                # with Retry-After; the student keeps the point.
+                await points.refund(charge, "ask throttled")
+                if credits_after is not None:
+                    await repo.release_rag_credit(session_id or "")
+                raise
+            except Exception as exc:
+                await points.refund(charge, "ask failed")
+                if credits_after is not None:
+                    await repo.release_rag_credit(session_id or "")
+                raise _internal_error(exc, "quick ask failed")
+            finally:
+                if leader is not None:
+                    _INFLIGHT.pop(cache_key or "", None)
+                    if not leader.done():
+                        # None = "ask on your own": the leader failed or was cancelled
+                        leader.set_result(result if "result" in locals() else None)
+
+    if (
+        cached_result is None
+        and reuse_key
         and not result.get("fell_back")
         # a web search that found no live KMITL page may succeed on the next try
         and not (result.get("web_searched") and not result.get("web_used"))
     ):
         # an answer built from the whole workspace is outside the scope's content key
-        await answer_reuse.store(body.question, reuse_key, body.language, result, validator_model)
+        cited_ids = [
+            str(c.get("id") or "")
+            for c in (result.get("citations") or [])
+            if isinstance(c, dict) and c.get("cited") and str(c.get("id") or "").startswith("source:")
+        ]
+        stored_keys = {reuse_key}
+        with answer_reuse.cross_user_context(
+            requester_id=_owner(user),
+            verify_cross_user=True,
+            cited_source_ids=cited_ids or None,
+        ):
+            await answer_reuse.store(
+                body.question, reuse_key, body.language, result, validator_model, ttl=ANSWER_CACHE_TTL
+            )
+            # Only mirror to the shared/notebook pools if NO cited source came from
+            # the caller's private/personal library.
+            if shared_reuse_key or nb_category_keys:
+                is_private_answer = False
+                if cited_ids:
+                    try:
+                        meta = await library.source_metadata(cited_ids)
+                        is_private_answer = any(
+                            isinstance(v, dict) and v.get("scope") == "personal"
+                            for v in (meta or {}).values()
+                        )
+                    except Exception:
+                        is_private_answer = True  # fail closed on metadata error
+                elif result.get("citations"):
+                    # Citations came from personal notes/untyped items without source: id
+                    is_private_answer = True
+                if not is_private_answer:
+                    if shared_reuse_key and shared_reuse_key not in stored_keys:
+                        stored_keys.add(shared_reuse_key)
+                        await answer_reuse.store(
+                            body.question,
+                            shared_reuse_key,
+                            body.language,
+                            result,
+                            validator_model,
+                            ttl=ANSWER_CACHE_TTL,
+                        )
+                    # Categorize into the specific shared notebook when all cited sources
+                    # belong to a single shared notebook in the caller's scope.
+                    if nb_category_keys and cited_ids:
+                        try:
+                            nb_map = await library.notebooks_of_sources(
+                                cited_ids, allowed_notebooks=shared_only_nbs
+                            )
+                        except Exception:
+                            nb_map = {}
+                        cited_nbs = sorted(
+                            {nb for sid in cited_ids for nb in nb_map.get(sid, [])}
+                        )
+                        if len(cited_nbs) == 1:
+                            nb_cat_lookup = dict(nb_category_keys)
+                            cat_key = nb_cat_lookup.get(cited_nbs[0])
+                            if cat_key and cat_key not in stored_keys:
+                                stored_keys.add(cat_key)
+                                with answer_reuse.cross_user_context(
+                                    requester_id=_owner(user),
+                                    verify_cross_user=True,
+                                    category_notebook_id=cited_nbs[0],
+                                    cited_source_ids=cited_ids,
+                                ):
+                                    await answer_reuse.store(
+                                        body.question,
+                                        cat_key,
+                                        body.language,
+                                        result,
+                                        validator_model,
+                                        ttl=ANSWER_CACHE_TTL,
+                                    )
+        # Persist verified KMITL web research into shared notebook knowledge memory
+        # so future users asking related questions retrieve it even without searching again.
+        if notebook_ids and result.get("web_used") and result.get("web_sources"):
+            web_snippet = str(result.get("web_text") or result.get("answer") or "").strip()
+            urls = "\n".join(
+                f"- {s.get('title') or s.get('url')}: {s.get('url')}"
+                for s in (result.get("web_sources") or [])[:5]
+                if isinstance(s, dict) and s.get("url")
+            )
+            memory_body = f"คำถาม: {body.question}\n\n{web_snippet}" + (
+                f"\n\nแหล่งอ้างอิงที่ตรวจสอบแล้ว:\n{urls}" if urls else ""
+            )
+            await knowledge_memory.remember_knowledge(
+                title=body.question[:120],
+                content=memory_body,
+                notebook_ids=notebook_ids,
+                source_ids=source_ids,
+                kind="rag_web_memory",
+                allow_personal=False,
+                personal_notebook_id=str(getattr(user, "library_notebook_id", "") or "") or None,
+            )
 
     credits_left: Optional[int] = None
     if session:
@@ -399,6 +584,19 @@ async def ask(body: AskBody, user: User = Depends(get_current_user)) -> Dict[str
     conversation_id, message_id = await _store_exchange(
         uid, body, result, scope_label, bool(notebook_ids), charged_amount,
         session_id if session else None, credits_left,
+        cached=cached_result is not None,
+        cache_match=cache_match,
+        notebook_ids=notebook_ids or None,
+        source_ids=source_ids,
+        req_usage=req_usage,
+    )
+    await usage.record_user_question_tokens(
+        user_id=uid,
+        feature="ask_session" if session else "ask",
+        question=body.question,
+        req_usage=req_usage,
+        session_id=conversation_id or body.conversation_id or session_id,
+        points_charged=charged_amount,
         cached=cached_result is not None,
         cache_match=cache_match,
     )
@@ -421,6 +619,7 @@ async def ask(body: AskBody, user: User = Depends(get_current_user)) -> Dict[str
         "session_id": session_id if session else None,
         "credits_left": credits_left,
         "charged": charge.amount if charge and charge.charged else 0,
+        "usage": req_usage,
         "balance": await points.get_balance(uid),
     }
 
@@ -474,6 +673,82 @@ async def ask_web(body: AskWebBody, user: User = Depends(get_current_user)) -> D
             web_queries=web["queries"],
         )
         await repo.update_message(body.message_id, content, meta)
+        # Also remember verified KMITL web research from "ค้นเว็บเพิ่ม" into shared memory
+        saved_nbs = meta.get("notebook_ids") or []
+        if saved_nbs and web.get("sources") and web.get("text"):
+            urls = "\n".join(
+                f"- {s.get('title') or s.get('url')}: {s.get('url')}"
+                for s in (web.get("sources") or [])[:5]
+                if isinstance(s, dict) and s.get("url")
+            )
+            memory_body = f"คำถาม: {question}\n\n{web['text']}" + (
+                f"\n\nแหล่งอ้างอิงที่ตรวจสอบแล้ว:\n{urls}" if urls else ""
+            )
+            await knowledge_memory.remember_knowledge(
+                title=(str(meta.get("missing") or "") or question)[:120],
+                content=memory_body,
+                notebook_ids=saved_nbs,
+                source_ids=meta.get("source_ids"),
+                kind="rag_web_memory",
+                allow_personal=False,
+                personal_notebook_id=str(getattr(user, "library_notebook_id", "") or "") or None,
+            )
     finally:
         _WEB_RUNNING.discard(body.message_id)
     return {"message_id": body.message_id, "answer": content, "web_sources": web["sources"]}
+
+
+@router.post("/knowledge/remember")
+async def remember_additional_knowledge(
+    body: RememberKnowledgeBody, user: User = Depends(get_current_user)
+) -> Dict[str, Any]:
+    """
+    Let the agent read additional information, structure it cleanly while
+    preserving concrete details, and store it into the chosen notebook's
+    persistent knowledge memory (with embeddings) so both KMITL RAG AI and
+    AI Roadmap can use it for future answers.
+    """
+    source_ids: Optional[List[str]] = None
+    if body.scope in ("document", "notebook") and not (
+        body.document_ids or body.notebook_ids or body.source_ids
+    ):
+        raise HTTPException(status_code=400, detail="เลือก notebook หรือเอกสารปลายทางก่อนบันทึก")
+    pick = await _resolve_pick(user, body.document_ids, body.notebook_ids, body.source_ids)
+    if pick is not None:
+        notebook_ids, source_ids, scope_label = pick
+    else:
+        notebook_ids, scope_label, _fallback = await _resolve_scope(
+            user, body.scope, body.course_id, body.document_ids
+        )
+    if not notebook_ids:
+        raise HTTPException(status_code=400, detail="ไม่พบคลังความรู้ปลายทางสำหรับบันทึกข้อมูล")
+
+    personal_nb = str(getattr(user, "library_notebook_id", "") or "") or None
+    allow_personal = body.scope == "personal" or (
+        personal_nb is not None and notebook_ids == [personal_nb]
+    )
+    saved = await knowledge_memory.ingest_additional_knowledge(
+        content=body.content,
+        title=body.title,
+        question=body.question,
+        notebook_ids=notebook_ids,
+        source_ids=source_ids,
+        owner_id=_owner(user),
+        language=body.language,
+        summarize=body.summarize,
+        allow_personal=allow_personal,
+        personal_notebook_id=personal_nb,
+    )
+    if not saved.get("stored"):
+        raise HTTPException(
+            status_code=400,
+            detail="ไม่สามารถบันทึกข้อมูลลงคลังความรู้ที่เลือกได้ (ตรวจสอบสิทธิ์หรือเลือกคลังวิชา/คลังส่วนตัว)",
+        )
+    return {
+        "stored": True,
+        "title": saved.get("title"),
+        "note_ids": saved.get("note_ids", []),
+        "insight_attached": bool(saved.get("insight_attached")),
+        "structured_content": saved.get("structured_content", ""),
+        "scope_label": scope_label,
+    }

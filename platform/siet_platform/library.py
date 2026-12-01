@@ -605,6 +605,46 @@ async def source_ids_of_notebooks(notebook_ids: Sequence[str]) -> List[str]:
     return list(dict.fromkeys(str(r.get("source")) for r in rows or [] if r.get("source")))
 
 
+async def notebooks_of_sources(
+    source_ids: Sequence[str],
+    *,
+    allowed_notebooks: Optional[Sequence[str]] = None,
+) -> Dict[str, List[str]]:
+    """Map ``{source_id: [notebook_id, ...]}`` via SurrealDB ``reference`` edges."""
+    srcs = [s for s in dict.fromkeys(source_ids or []) if is_valid_record_id(s, "source")]
+    if not srcs:
+        return {}
+    nbs = (
+        [n for n in dict.fromkeys(allowed_notebooks or []) if is_valid_record_id(n, "notebook")]
+        if allowed_notebooks is not None
+        else None
+    )
+    if allowed_notebooks is not None and not nbs:
+        return {}
+    if nbs is not None:
+        rows = await repo_query(
+            "SELECT in AS source, out AS notebook FROM reference WHERE in IN $srcs AND out IN $nbs",
+            {
+                "srcs": [ensure_record_id(s) for s in srcs],
+                "nbs": [ensure_record_id(n) for n in nbs],
+            },
+        )
+    else:
+        rows = await repo_query(
+            "SELECT in AS source, out AS notebook FROM reference WHERE in IN $srcs",
+            {"srcs": [ensure_record_id(s) for s in srcs]},
+        )
+    mapping: Dict[str, List[str]] = {}
+    for row in rows or []:
+        src = str(row.get("source") or "")
+        nb = str(row.get("notebook") or "")
+        if src and nb and nb.startswith("notebook:"):
+            mapping.setdefault(src, [])
+            if nb not in mapping[src]:
+                mapping[src].append(nb)
+    return mapping
+
+
 PREVIEW_CHARS = 4000
 
 

@@ -90,20 +90,40 @@ def test_unknown_ids_and_cycles_are_skipped():
 
 
 def test_depth_limit():
-    nodes, _ = roadmap_edit.apply_edit_ops(_nodes(), [{"op": "add", "ref": "d", "label": "detail", "parent": "n4"}])
-    deep = next(n for n in nodes if n["label"] == "detail")
-    assert deep["level"] == 2
+    from siet_community import roadmap_plan
+
+    nodes = _nodes()
+    parent = "n4"
+    for depth in range(2, roadmap_plan.MAX_DEPTH + 1):
+        nodes, _ = roadmap_edit.apply_edit_ops(
+            nodes, [{"op": "add", "ref": f"d{depth}", "label": f"detail {depth}", "parent": parent}]
+        )
+        added = next(n for n in nodes if n["label"] == f"detail {depth}")
+        assert added["level"] == depth
+        parent = added["id"]
     with pytest.raises(InvalidInputError):
-        roadmap_edit.apply_edit_ops(nodes, [{"op": "add", "label": "too deep", "parent": deep["id"]}])
+        roadmap_edit.apply_edit_ops(nodes, [{"op": "add", "label": "too deep", "parent": parent}])
 
 
 def test_move_that_would_push_a_subtree_too_deep_is_skipped():
+    from siet_community import roadmap_plan
+
     base = _nodes()
+    # Build a chain down to MAX_DEPTH - 1 under n2 (n2 -> n4 -> d2 -> ... -> deepest)
+    parent = "n4"
+    for depth in range(2, roadmap_plan.MAX_DEPTH):
+        nid = f"d{depth}"
+        base.append(
+            {"id": nid, "label": f"sub {depth}", "description": "", "category": "แนวคิดหลัก",
+             "parent": parent, "level": depth, "order": 1, "refs": [], "from_library": False, "sources": []}
+        )
+        parent = nid
+    # Moving n2 under n1 pushes its subtree to MAX_DEPTH (allowed); then moving n1 under n3 would exceed MAX_DEPTH (skipped)
     nodes, changes = roadmap_edit.apply_edit_ops(
         base, [{"op": "move", "id": "n2", "parent": "n1"}, {"op": "move", "id": "n1", "parent": "n3"}]
     )
     by = _by_id(nodes)
-    assert by["n1"]["parent"] is None and by["n2"]["parent"] == "n1" and by["n4"]["level"] == 2
+    assert by["n1"]["parent"] is None and by["n2"]["parent"] == "n1" and by[parent]["level"] == roadmap_plan.MAX_DEPTH
     assert changes["updated"] == ["n2"]
 
 
@@ -137,12 +157,15 @@ def test_input_is_not_mutated():
 
 
 def test_node_ceiling():
+    from siet_community import roadmap_plan
+
+    ceiling = roadmap_plan.MAX_NODES
     many = _nodes() + [
         {"id": f"n{i}", "label": f"c{i}", "description": "", "category": "พื้นฐาน", "parent": "n1",
          "level": 1, "order": i, "refs": [], "from_library": False, "sources": []}
-        for i in range(6, 201)
+        for i in range(6, ceiling + 1)
     ]
-    assert len(many) == 200
+    assert len(many) == ceiling
     with pytest.raises(InvalidInputError):
         roadmap_edit.apply_edit_ops(many, [{"op": "add", "label": "one more", "after": "n3"}])
 

@@ -192,6 +192,9 @@ def _entry_metadata(entry: Dict[str, Any]) -> Dict[str, Any]:
         "cached_question": entry.get("normalized_question") or entry.get("question"),
         "created_at": entry.get("created_at"),
         "expires_at": entry.get("expires_at"),
+        "owner_id": entry.get("owner_id"),
+        "category_notebook_id": entry.get("category_notebook_id"),
+        "cited_source_ids": entry.get("cited_source_ids"),
         # the caller's whole result, when it stored one (None for plain answers)
         "payload": entry.get("payload"),
     }

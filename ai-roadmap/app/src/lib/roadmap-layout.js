@@ -2,17 +2,24 @@
  * Turn a roadmap's nodes into boxes and connector lines.
  *
  * Main nodes (no parent) run top to bottom and are grouped into lanes by
- * category. A node's children branch out to the right: sub-nodes in a second
- * column, their details in a third. Pure function - no DOM.
+ * category. A node's children branch out recursively to the right across
+ * arbitrary depth columns (main -> sub -> detail -> deeper levels). Pure function - no DOM.
  */
 
 const MAIN = { x: 184, w: 272, h: 56 }
-const SUB = { x: 536, w: 240, h: 46 }
-const DETAIL = { x: 840, w: 240, h: 46 }
+const SUB = { x: 536, w: 256, h: 48 }
+const DETAIL = { x: 856, w: 300, h: 50 }
+const DEEPER_STEP = 356
 const GAP_MAIN = 30
 const GAP_BRANCH = 12
 const LANE_PAD = 24
 const EDGE_PAD = 16
+
+function columnFor(depth) {
+  if (depth === 0) return { ...MAIN, kind: 'main' }
+  if (depth === 1) return { ...SUB, kind: 'sub' }
+  return { x: DETAIL.x + (depth - 2) * DEEPER_STEP, w: DETAIL.w, h: DETAIL.h, kind: 'detail' }
+}
 
 /**
  * The five learning stages get fixed colours; anything else cycles.
@@ -99,11 +106,62 @@ export function layoutRoadmap(rawNodes) {
   const boxes = []
   const lines = []
   const lanes = []
-  let hasSubs = false
-  let hasDetails = false
+  let maxRight = MAIN.x + MAIN.w
   let cursor = LANE_PAD
   let lane = null
   let previousMain = null
+
+  function measureSubtree(node, depth, seen) {
+    const col = columnFor(depth)
+    if (seen.has(node.id)) return { node, depth, col, children: [], height: col.h, childrenHeight: 0 }
+    const nextSeen = new Set(seen)
+    nextSeen.add(node.id)
+    const rawChildren = childrenOf.get(node.id) || []
+    const children = rawChildren.map((child) => measureSubtree(child, depth + 1, nextSeen))
+    const childrenHeight = children.length
+      ? children.reduce((sum, item) => sum + item.height, 0) + (children.length - 1) * GAP_BRANCH
+      : 0
+    return {
+      node,
+      depth,
+      col,
+      children,
+      childrenHeight,
+      height: Math.max(col.h, childrenHeight),
+    }
+  }
+
+  function placeSubtree(tree, top, color, mainIndex) {
+    const { node, depth, col, children, childrenHeight, height } = tree
+    const y = top + (height - col.h) / 2
+    const box = {
+      id: node.id,
+      kind: col.kind,
+      node,
+      ...(depth === 0 ? { index: mainIndex + 1 } : {}),
+      color,
+      x: col.x,
+      y,
+      w: col.w,
+      h: col.h,
+      cy: y + col.h / 2,
+    }
+    boxes.push(box)
+    maxRight = Math.max(maxRight, col.x + col.w)
+
+    if (children.length) {
+      const childCol = columnFor(depth + 1)
+      let childCursor = top + (height - childrenHeight) / 2
+      const childBoxes = []
+      for (const childTree of children) {
+        const childBox = placeSubtree(childTree, childCursor, color, mainIndex)
+        childBoxes.push(childBox)
+        childCursor += childTree.height + GAP_BRANCH
+      }
+      lines.push(...branchLines(col.x + col.w, box.cy, (col.x + col.w + childCol.x) / 2, childBoxes, childCol.x))
+    }
+    return box
+  }
 
   mains.forEach((main, mainIndex) => {
     const category = main.category || 'ทั่วไป'
@@ -116,21 +174,8 @@ export function layoutRoadmap(rawNodes) {
       lanes.push(lane)
     }
 
-    const subs = childrenOf.get(main.id) || []
-    const subBlocks = subs.map((sub) => {
-      const details = childrenOf.get(sub.id) || []
-      return { sub, details, height: Math.max(SUB.h, stackHeight(details.length, DETAIL.h)) }
-    })
-    const branchHeight = subBlocks.reduce((sum, block) => sum + block.height, 0) + Math.max(0, subBlocks.length - 1) * GAP_BRANCH
-    const blockHeight = Math.max(MAIN.h, branchHeight)
-    const blockTop = cursor
-
-    const mainBox = {
-      id: main.id, kind: 'main', node: main, index: mainIndex + 1, color: lane.color,
-      x: MAIN.x, y: blockTop + (blockHeight - MAIN.h) / 2, w: MAIN.w, h: MAIN.h,
-    }
-    mainBox.cy = mainBox.y + MAIN.h / 2
-    boxes.push(mainBox)
+    const tree = measureSubtree(main, 0, new Set())
+    const mainBox = placeSubtree(tree, cursor, lane.color, mainIndex)
     if (previousMain) {
       lines.push({
         kind: 'solid', arrow: true,
@@ -138,41 +183,10 @@ export function layoutRoadmap(rawNodes) {
       })
     }
     previousMain = mainBox
-
-    let subCursor = blockTop + (blockHeight - branchHeight) / 2
-    const subBoxes = []
-    for (const block of subBlocks) {
-      hasSubs = true
-      const subBox = {
-        id: block.sub.id, kind: 'sub', node: block.sub, color: lane.color,
-        x: SUB.x, y: subCursor + (block.height - SUB.h) / 2, w: SUB.w, h: SUB.h,
-      }
-      subBox.cy = subBox.y + SUB.h / 2
-      boxes.push(subBox)
-      subBoxes.push(subBox)
-
-      let detailCursor = subCursor + (block.height - stackHeight(block.details.length, DETAIL.h)) / 2
-      const detailBoxes = []
-      for (const detail of block.details) {
-        hasDetails = true
-        const detailBox = {
-          id: detail.id, kind: 'detail', node: detail, color: lane.color,
-          x: DETAIL.x, y: detailCursor, w: DETAIL.w, h: DETAIL.h, cy: detailCursor + DETAIL.h / 2,
-        }
-        boxes.push(detailBox)
-        detailBoxes.push(detailBox)
-        detailCursor += DETAIL.h + GAP_BRANCH
-      }
-      lines.push(...branchLines(SUB.x + SUB.w, subBox.cy, (SUB.x + SUB.w + DETAIL.x) / 2, detailBoxes, DETAIL.x))
-      subCursor += block.height + GAP_BRANCH
-    }
-    lines.push(...branchLines(MAIN.x + MAIN.w, mainBox.cy, (MAIN.x + MAIN.w + SUB.x) / 2, subBoxes, SUB.x))
-
-    cursor = blockTop + blockHeight + GAP_MAIN
+    cursor += tree.height + GAP_MAIN
   })
 
   if (lane) closeLane(lane, cursor)
   const height = lane ? lane.top + lane.height : 0
-  const right = hasDetails ? DETAIL.x + DETAIL.w : hasSubs ? SUB.x + SUB.w : MAIN.x + MAIN.w
-  return { width: right + EDGE_PAD, height, lanes, boxes, lines }
+  return { width: maxRight + EDGE_PAD, height, lanes, boxes, lines }
 }

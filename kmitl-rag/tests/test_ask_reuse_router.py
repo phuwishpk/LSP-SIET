@@ -134,11 +134,11 @@ async def test_fresh_answer_is_stored_and_returns_message_id(world):
 
 
 @pytest.mark.asyncio
-async def test_similar_question_served_from_cache_without_points(world):
+async def test_similar_question_served_from_cache_still_charges_points(world):
     world["hit"] = (dict(RESULT), "similar")
     r = await router.ask(body(question="ค่าเทอมคณะนี้ราคาเท่าไหร่"), user=USER)
     assert world["asked"] == 0 and r["cached"] is True and r["cache_match"] == "similar"
-    assert r["charged"] == 0 and world["points"].refunds
+    assert r["charged"] == 1 and not world["points"].refunds
 
 
 @pytest.mark.asyncio

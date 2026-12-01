@@ -2404,3 +2404,87 @@ async def user_stats(user_id: int) -> Dict[str, int]:
         "courses": int(row.courses or 0),
         "earned": int(row.earned or 0),
     }
+
+
+async def save_roadmap_node_exchange(
+    *,
+    user_id: int,
+    session_id: str,
+    node_id: Optional[str],
+    question: str,
+    answer: str,
+    meta: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Persist one per-user Q&A turn for a roadmap node (best-effort)."""
+    nid = str(node_id or "__plan__")[:64]
+    sid = str(session_id or "")[:96]
+    if not sid:
+        return
+    try:
+        meta_text = json.dumps(meta or {}, ensure_ascii=False)
+        async with _mariadb_session() as session:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO roadmap_node_messages (user_id, session_id, node_id, role, content, meta_json)
+                    VALUES (:uid, :sid, :nid, 'user', :q, NULL),
+                           (:uid, :sid, :nid, 'assistant', :a, :meta)
+                    """
+                ),
+                {"uid": int(user_id), "sid": sid, "nid": nid, "q": str(question), "a": str(answer), "meta": meta_text},
+            )
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+async def list_roadmap_node_messages(user_id: int, session_id: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Return ``{node_id: [{role, content, ...}]}`` for one user's roadmap."""
+    sid = str(session_id or "")[:96]
+    if not sid:
+        return {}
+    try:
+        async with _mariadb_session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT node_id, role, content, meta_json, created_at
+                          FROM roadmap_node_messages
+                         WHERE user_id = :uid AND session_id = :sid
+                         ORDER BY id ASC
+                         LIMIT 500
+                        """
+                    ),
+                    {"uid": int(user_id), "sid": sid},
+                )
+            ).all()
+    except Exception:  # pragma: no cover - defensive
+        return {}
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for node_id, role, content, meta_json, created_at in rows or []:
+        meta: Dict[str, Any] = {}
+        if meta_json:
+            try:
+                parsed = json.loads(meta_json)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except (TypeError, ValueError):
+                meta = {}
+        entry: Dict[str, Any] = {
+            "role": str(role),
+            "content": str(content),
+            "created_at": _iso(created_at),
+        }
+        if role == "assistant":
+            entry.update(
+                {
+                    "citations": meta.get("citations") or [],
+                    "web_sources": meta.get("web_sources") or [],
+                    "cached": bool(meta.get("cached")),
+                    "charged": meta.get("charged"),
+                    "usage": meta.get("usage"),
+                }
+            )
+        grouped.setdefault(str(node_id or "__plan__"), []).append(entry)
+    return grouped

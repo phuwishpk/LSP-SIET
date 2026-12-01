@@ -30,10 +30,13 @@ from siet_platform import usage
 from siet_platform.retrieval import (
     content_key,
     search_in_notebooks,
+    source_full_texts,
     source_summaries,
 )
 
-ANSWER_CACHE_TTL = int(os.getenv("RAG_ANSWER_CACHE_TTL", "600") or 600)
+# 24 hours by default: scope_key fingerprints every notebook's knowledge_version,
+# source count and last update, so edits invalidate cached answers immediately.
+ANSWER_CACHE_TTL = int(os.getenv("RAG_ANSWER_CACHE_TTL", "86400") or 86400)
 
 
 def answer_cache_key(
@@ -45,6 +48,7 @@ def answer_cache_key(
     web: Optional[str],
     language: str,
     model_id: Optional[str],
+    detail: str = "standard",
 ) -> str:
     """
     Cache key for a single (history-free) question.
@@ -59,18 +63,18 @@ def answer_cache_key(
     import json
 
     normalised = " ".join((question or "").strip().lower().split())
-    payload = json.dumps(
-        [
-            normalised,
-            sorted(str(n) for n in (notebook_ids or [])),
-            sorted(str(s) for s in (source_ids or [])) if source_ids is not None else None,
-            bool(allow_global_fallback),
-            (web or "auto").lower(),
-            (language or "th").lower(),
-            model_id or "",
-        ],
-        ensure_ascii=False,
-    )
+    parts: List[Any] = [
+        normalised,
+        sorted(str(n) for n in (notebook_ids or [])),
+        sorted(str(s) for s in (source_ids or [])) if source_ids is not None else None,
+        bool(allow_global_fallback),
+        (web or "auto").lower(),
+        (language or "th").lower(),
+        model_id or "",
+    ]
+    if detail and detail != "standard":
+        parts.append(f"detail:{detail}")
+    payload = json.dumps(parts, ensure_ascii=False)
     return "rag:answer:v1:" + hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
@@ -88,7 +92,11 @@ MAX_CHUNK_CHARS = 1800
 # Stored summaries are dense by design; cutting them at chunk length throws away
 # exactly the overview a broad question needs.
 MAX_INSIGHT_CHARS = 5000
+MAX_FULL_TEXT_CHUNK_CHARS = 12000
 MAX_CONTEXT_CHARS = _env_int("RAG_MAX_CONTEXT_CHARS", 14000, 2000, 40000)
+# Deep (NotebookLM-style) retrieval budget
+DEEP_MAX_CHUNKS = _env_int("RAG_DEEP_MAX_CHUNKS", 14, 6, 30)
+DEEP_MAX_CONTEXT_CHARS = _env_int("RAG_DEEP_MAX_CONTEXT_CHARS", 80000, 14000, 200000)
 
 
 def _extract_snippet(result: Dict[str, Any]) -> str:
@@ -98,7 +106,13 @@ def _extract_snippet(result: Dict[str, Any]) -> str:
     content = "\n".join(str(m) for m in raw_matches if m)
     if not content:
         content = str(result.get("content") or result.get("text") or "")
-    limit = MAX_INSIGHT_CHARS if result.get("kind") == "insight" else MAX_CHUNK_CHARS
+    kind = result.get("kind")
+    if kind == "full_text":
+        limit = MAX_FULL_TEXT_CHUNK_CHARS
+    elif kind in ("insight", "note"):
+        limit = MAX_INSIGHT_CHARS
+    else:
+        limit = MAX_CHUNK_CHARS
     return content.strip()[:limit]
 
 
@@ -114,24 +128,27 @@ async def _search_notebooks(
     question: str,
     notebook_ids: Sequence[str],
     source_ids: Optional[Sequence[str]] = None,
+    *,
+    limit: Optional[int] = None,
 ) -> List[Any]:
     """Search only the documents inside the given notebooks (or just ``source_ids``)."""
     try:
         return await search_in_notebooks(
-            question, notebook_ids, results=MAX_CHUNKS, source_ids=source_ids
+            question, notebook_ids, results=limit or MAX_CHUNKS, source_ids=source_ids
         )
     except Exception as exc:
         logger.warning(f"quick-ask: scoped search failed: {exc}")
         return []
 
 
-async def _search_global(question: str) -> List[Any]:
+async def _search_global(question: str, *, limit: Optional[int] = None) -> List[Any]:
+    cap = (limit or MAX_CHUNKS) * 4
     try:
-        return await vector_search(question, MAX_CHUNKS * 4, source=True, note=True) or []
+        return await vector_search(question, cap, source=True, note=True) or []
     except Exception as exc:
         logger.debug(f"quick-ask vector search unavailable ({exc}); trying text search")
     try:
-        return await text_search(question, MAX_CHUNKS * 4, source=True, note=True) or []
+        return await text_search(question, cap, source=True, note=True) or []
     except Exception as exc:
         logger.warning(f"quick-ask retrieval skipped: {exc}")
         return []
@@ -143,37 +160,73 @@ async def retrieve(
     *,
     allow_global_fallback: bool = True,
     source_ids: Optional[Sequence[str]] = None,
+    deep: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Return up to MAX_CHUNKS citation dicts: {index, id, title, snippet, score}.
+    Return citation dicts: {index, id, title, snippet, score}.
+
+    In ``deep=True`` mode (NotebookLM-style), expands retrieval to include stored
+    summaries and full-text sections of the picked / top-matching documents so
+    broad curriculum or multi-chapter questions see the whole picture.
 
     When the caller picked an explicit scope (a course, their own files, one
     document) ``allow_global_fallback`` must be False – answering from the whole
     workspace would silently break the promise made in the UI.
     """
+    chunk_limit = DEEP_MAX_CHUNKS if deep else MAX_CHUNKS
+    char_limit = DEEP_MAX_CONTEXT_CHARS if deep else MAX_CONTEXT_CHARS
+
     results: List[Any] = []
     used_global = False
     if notebook_ids:
-        results = await _search_notebooks(question, notebook_ids, source_ids)
+        if deep:
+            results = await _search_notebooks(question, notebook_ids, source_ids, limit=chunk_limit)
+        else:
+            results = await _search_notebooks(question, notebook_ids, source_ids)
         if not results and not allow_global_fallback:
             return []
     if not results and allow_global_fallback:
-        results = await _search_global(question)
+        results = await _search_global(question, limit=chunk_limit) if deep else await _search_global(question)
         used_global = bool(results)
 
+    if deep and results:
+        target_sources: List[str] = []
+        if source_ids:
+            target_sources = [str(s) for s in dict.fromkeys(source_ids) if str(s).startswith("source:")][:3]
+        else:
+            for r in results:
+                if isinstance(r, dict):
+                    rid = str(r.get("id") or "")
+                    if rid.startswith("source:") and rid not in target_sources:
+                        target_sources.append(rid)
+                if len(target_sources) >= 2:
+                    break
+        if target_sources:
+            summaries = await source_summaries(target_sources, limit=2)
+            full_sections = await source_full_texts(
+                target_sources,
+                chunk_chars=MAX_FULL_TEXT_CHUNK_CHARS,
+                max_chunks_per_source=6,
+                max_total_chars=max(24000, char_limit - 16000),
+                query=question,
+            )
+            # Reserve slots so summaries and full-text sections are NEVER starved
+            # when vector search already returned ``chunk_limit`` chunks!
+            reserved_top = max(4, chunk_limit - len(summaries) - len(full_sections))
+            results = list(results[:reserved_top]) + summaries + full_sections + list(results[reserved_top:])
     # One specific document was picked: make sure its overview is part of the
     # context even when the best-matching passages are all from the introduction.
-    if source_ids and len(source_ids) <= 3 and results:
-        if not any(isinstance(r, dict) and r.get("kind") == "insight" for r in results[:MAX_CHUNKS]):
+    elif source_ids and len(source_ids) <= 3 and results:
+        if not any(isinstance(r, dict) and r.get("kind") == "insight" for r in results[:chunk_limit]):
             summaries = await source_summaries(source_ids, limit=1)
             if summaries:
-                results = list(results[: MAX_CHUNKS - 1]) + summaries
+                results = list(results[: chunk_limit - 1]) + summaries
 
     citations: List[Dict[str, Any]] = []
     seen: set[str] = set()
     used_chars = 0
     for item in results:
-        if len(citations) >= MAX_CHUNKS:
+        if len(citations) >= chunk_limit:
             break
         if not isinstance(item, dict):
             continue
@@ -185,7 +238,7 @@ async def retrieve(
         key = content_key(snippet)
         if key in seen:
             continue
-        if citations and used_chars + len(snippet) > MAX_CONTEXT_CHARS:
+        if citations and used_chars + len(snippet) > char_limit:
             continue
         seen.add(key)
         used_chars += len(snippet)
@@ -384,6 +437,31 @@ SYSTEM_PROMPT = (
 )
 
 
+DEEP_SYSTEM_PROMPT = (
+    "You are 'KMITL RAG AI', the deep-research study assistant of Nungsue (KMITL). "
+    "Start directly with the answer: no greeting and no self-introduction. "
+    "Read EVERY retrieved passage, document summary, AI memory note, and full-text section "
+    "thoroughly before answering. "
+    "Provide a comprehensive, well-structured, detailed answer in the requested language "
+    "(use Markdown headings, bullet lists, or tables where helpful — do NOT artificially "
+    "truncate or skip important items such as course lists, academic years, semesters, "
+    "credit counts, prerequisites, career paths, or step-by-step details present in the sources). "
+    "Cite the knowledge you used inline like [1] or [2]. "
+    "Cite only passages you actually used, and never invent citations; a sentence saying the "
+    "knowledge does not cover something carries no citation. "
+    "Do NOT write a reference list or a 'sources' section yourself: the app appends the "
+    "references after your answer."
+)
+
+SYNTHESIS_SYSTEM_PROMPT = (
+    "You are the final synthesis agent of 'KMITL RAG AI' (Nungsue, KMITL). "
+    "Combine the library answer (citing [n]) and the verified KMITL web research (citing [Wn]) "
+    "into ONE clear, comprehensive, well-structured Markdown answer in the requested language. "
+    "Preserve every factual detail and keep all inline citations ([n] and [Wn]) accurately attached "
+    "to the claims they support. Never invent new facts or citations, and do NOT write a reference list."
+)
+
+
 async def quick_ask(
     *,
     owner_id: str,
@@ -396,9 +474,14 @@ async def quick_ask(
     allow_global_fallback: bool = True,
     source_ids: Optional[Sequence[str]] = None,
     web: Optional[str] = None,
+    detail: str = "standard",
 ) -> Dict[str, Any]:
     """
     Answer from the library, with Google Search as the fallback / supporting source.
+
+    When ``detail == "deep"``, performs NotebookLM-style deep retrieval (summaries +
+    full-text document sections + saved AI memory notes), removes the 150-350 word
+    cap, and runs a final synthesis step whenever web research adds verified facts.
 
     Returns ``answer`` (library passages cited ``[n]``, web pages ``[Wn]``),
     ``citations`` (each flagged ``cited``), ``web_sources`` and ``web_used``.
@@ -406,21 +489,32 @@ async def quick_ask(
     question = (question or "").strip()
     if not question:
         raise ValueError("question is required")
+    is_deep = (detail or "standard").lower() == "deep"
     usage.set_context(feature="ask", user_id=owner_id if str(owner_id).isdigit() else None)
-    citations = await retrieve(
-        question,
-        notebook_ids,
-        allow_global_fallback=allow_global_fallback,
-        source_ids=source_ids,
-    )
+    if is_deep:
+        citations = await retrieve(
+            question,
+            notebook_ids,
+            allow_global_fallback=allow_global_fallback,
+            source_ids=source_ids,
+            deep=True,
+        )
+    else:
+        citations = await retrieve(
+            question,
+            notebook_ids,
+            allow_global_fallback=allow_global_fallback,
+            source_ids=source_ids,
+        )
     web_mode = grounding.effective_web_mode(web)
     prompt = _build_prompt(question, citations, history, language, scope_label)
 
     # --- step 1: the library ---------------------------------------------
     rule = NO_WEB_RULE if web_mode == grounding.WEB_OFF else LIBRARY_ONLY_RULE
+    base_system = DEEP_SYSTEM_PROMPT if is_deep else SYSTEM_PROMPT
     first = await grounding.invoke_chat(
         prompt=prompt,
-        system=f"{SYSTEM_PROMPT} {rule}\n\n{COVERAGE_CONTRACT}",
+        system=f"{base_system} {rule}\n\n{COVERAGE_CONTRACT}",
         owner_id=owner_id,
         model_id=model_id,
     )
@@ -441,6 +535,7 @@ async def quick_ask(
     queries: List[str] = []
     search_ran = False
     web_ran = wants_web(web_mode, parsed["coverage"])
+    web_text = ""
     if web_ran:
         web = await web_step(
             topic=parsed["missing"] or question, language=language, owner_id=owner_id, model_id=model_id
@@ -448,9 +543,32 @@ async def quick_ask(
         search_ran = bool(web["searched"])
         sources = list(web["sources"])
         queries = list(web["queries"])
+        web_text = str(web.get("text") or "").strip()
         only, extra, _ungrounded = _HEADINGS.get(language[:2].lower(), _HEADINGS["en"])
         heading = only if parsed["coverage"] == "none" else extra
-        answer = f"{answer}\n\n**{heading}**\n\n{web['text']}".strip()
+        appended = f"{answer}\n\n**{heading}**\n\n{web_text}".strip()
+
+        # --- step 3 (deep mode): Agent Synthesizer combines library + verified web ---
+        if is_deep and sources and web_text and parsed["coverage"] != "none":
+            try:
+                synth = await grounding.invoke_chat(
+                    prompt=(
+                        f"Question: {question}\n"
+                        f"Answer language: {language}\n\n"
+                        f"Library draft (with [n] citations):\n{answer}\n\n"
+                        f"Verified KMITL web research (with [Wn] citations):\n{web_text}"
+                    ),
+                    system=SYNTHESIS_SYSTEM_PROMPT,
+                    owner_id=owner_id,
+                    model_id=model_id,
+                )
+                merged = (synth.get("text") or "").strip()
+                answer = merged if len(merged) >= 40 else appended
+            except Exception as exc:
+                logger.warning(f"quick-ask: deep synthesis fallback ({exc})")
+                answer = appended
+        else:
+            answer = appended
 
     used = (
         set()
@@ -466,6 +584,8 @@ async def quick_ask(
         "web_used": bool(sources),
         "web_queries": queries,
         "web_mode": web_mode,
+        "web_text": web_text,
+        "detail": "deep" if is_deep else "standard",
         # "full" | "partial" | "none": how well the chosen scope answered the question
         "coverage": parsed["coverage"],
         "web_searched": search_ran,

@@ -15,15 +15,50 @@ alone does not change when a new source is added).
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from loguru import logger
 
 from siet_core.database.repository import ensure_record_id, repo_query
 from siet_platform.cache.answer_cache import get_cached_answer, set_cached_answer
-from siet_platform.cache.intent_validator import validate_intent_match
+from siet_platform.cache.intent_validator import validate_cross_user_reuse, validate_intent_match
 from siet_platform.config import ANSWER_CACHE_INTENT_MIN_SIMILARITY
+
+_reuse_ctx: contextvars.ContextVar[Dict[str, Any]] = contextvars.ContextVar("answer_reuse_ctx", default={})
+
+
+@contextlib.contextmanager
+def cross_user_context(
+    *,
+    requester_id: Optional[str],
+    verify_cross_user: bool = True,
+    allowed_source_ids: Optional[Sequence[str]] = None,
+    force_verify: bool = False,
+    category_notebook_id: Optional[str] = None,
+    cited_source_ids: Optional[Sequence[str]] = None,
+) -> Iterator[None]:
+    """Attach requester identity, scope guards, and category metadata for cache reuse."""
+    token = _reuse_ctx.set(
+        {
+            "requester_id": str(requester_id) if requester_id else None,
+            "verify_cross_user": bool(verify_cross_user),
+            "allowed_source_ids": (
+                [str(s) for s in allowed_source_ids if s] if allowed_source_ids is not None else None
+            ),
+            "force_verify": bool(force_verify),
+            "category_notebook_id": str(category_notebook_id) if category_notebook_id else None,
+            "cited_source_ids": (
+                [str(s) for s in cited_source_ids if s] if cited_source_ids is not None else None
+            ),
+        }
+    )
+    try:
+        yield
+    finally:
+        _reuse_ctx.reset(token)
 
 PROMPT_VERSION = "rag-ask-v2"
 
@@ -61,6 +96,7 @@ async def scope_key(
     web: Optional[str],
     language: str,
     model_id: Optional[str],
+    detail: str = "standard",
 ) -> str:
     """Cache scope for one question: everything that changes the answer except the wording."""
     from kmitl_rag.ask import answer_cache_key
@@ -73,29 +109,143 @@ async def scope_key(
         web=web,
         language=language,
         model_id=model_id,
+        detail=detail,
     )
     prints = await notebook_fingerprints(list(notebook_ids or []))
     content = "|".join(f"{nb}={fp}" for nb, fp in sorted(prints.items()))
     return hashlib.sha1(f"{PROMPT_VERSION}|{base}|{content}".encode("utf-8")).hexdigest()
 
 
-async def lookup(question: str, key: str, language: str, model_id: str) -> Optional[Tuple[Dict[str, Any], str]]:
-    """``(payload, "exact" | "similar")`` for a reusable answer, else None. Never raises."""
+async def notebook_category_key(
+    *,
+    notebook_id: str,
+    web: Optional[str],
+    language: str,
+    model_id: Optional[str],
+    detail: str = "standard",
+) -> str:
+    """Cache category key scoped strictly to one shared notebook."""
+    return await scope_key(
+        notebook_ids=[notebook_id],
+        source_ids=None,
+        allow_global_fallback=False,
+        web=web,
+        language=language,
+        model_id=model_id,
+        detail=detail,
+    )
+
+
+def _cited_sources_allowed(
+    payload: Dict[str, Any],
+    match: Dict[str, Any],
+    allowed_source_ids: Optional[Sequence[str]],
+) -> bool:
+    """
+    When a caller explicitly restricted retrieval to ``allowed_source_ids``, reject
+    broader category-cache hits unless every cited ``source:`` is within that set.
+    """
+    if allowed_source_ids is None:
+        return True
+    allowed = {str(s) for s in allowed_source_ids if s}
+    if not allowed:
+        return False
+    cited = [str(s) for s in (match.get("cited_source_ids") or []) if s]
+    if not cited:
+        for item in payload.get("citations") or []:
+            if isinstance(item, dict) and item.get("cited"):
+                sid = str(item.get("id") or "")
+                if not sid.startswith("source:"):
+                    return False
+                cited.append(sid)
+    if not cited:
+        return False
+    return all(sid in allowed for sid in cited)
+
+
+def _answer_preview(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    if payload.get("answer"):
+        return str(payload["answer"])
+    if payload.get("text"):
+        return str(payload["text"])
+    if payload.get("nodes"):
+        title = str(payload.get("title") or "")
+        labels = ", ".join(str(n.get("label") or "") for n in (payload.get("nodes") or [])[:15] if isinstance(n, dict))
+        return f"{title}\n{labels}".strip()
+    return str(payload.get("title") or payload.get("description") or "")
+
+
+async def lookup(
+    question: str,
+    key: str,
+    language: str,
+    model_id: str,
+    *,
+    requester_id: Optional[str] = None,
+    verify_cross_user: Optional[bool] = None,
+) -> Optional[Tuple[Dict[str, Any], str]]:
+    """
+    ``(payload, "exact" | "similar" | "verified")`` for a reusable answer, else None.
+
+    When ``verify_cross_user`` is enabled (explicitly or via :func:`cross_user_context`)
+    and the matched cache entry was created by another user, the LLM verifier
+    (:func:`validate_cross_user_reuse`) MUST approve the reuse before the cached
+    answer is returned. Never raises.
+    """
+    ctx = _reuse_ctx.get()
+    eff_requester = requester_id if requester_id is not None else ctx.get("requester_id")
+    eff_verify = verify_cross_user if verify_cross_user is not None else bool(ctx.get("verify_cross_user"))
+    eff_allowed_sources = ctx.get("allowed_source_ids")
+    eff_force_verify = bool(ctx.get("force_verify"))
+
     try:
         _answer, _embedding, match = await get_cached_answer(question, key, language)
     except Exception as exc:
         logger.debug(f"answer reuse: lookup skipped: {exc}")
         return None
-    kind = (match or {}).get("match_type")
+    if not isinstance(match, dict):
+        return None
+
+    kind = match.get("match_type")
+    cached_owner = match.get("owner_id")
+    is_cross_user = bool(eff_verify and eff_requester and str(cached_owner or "") != str(eff_requester))
+    needs_llm_verify = is_cross_user or eff_force_verify
+
     if kind in ("exact", "semantic_high"):
         payload = match.get("payload")
-        return (payload, "exact" if kind == "exact" else "similar") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            return None
+        if not _cited_sources_allowed(payload, match, eff_allowed_sources):
+            return None
+        if needs_llm_verify:
+            verdict = await validate_cross_user_reuse(
+                new_question=question,
+                cached_question=str(match.get("cached_question") or ""),
+                cached_answer=_answer_preview(payload),
+                model_id=model_id,
+            )
+            return (payload, "verified") if verdict is True else None
+        return (payload, "exact" if kind == "exact" else "similar")
+
     if (
         kind == "semantic_mid"
         and match.get("intent_validation_required")
         and float(match.get("similarity", 0)) >= ANSWER_CACHE_INTENT_MIN_SIMILARITY
         and isinstance(match.get("candidate_payload"), dict)
     ):
+        payload = match["candidate_payload"]
+        if not _cited_sources_allowed(payload, match, eff_allowed_sources):
+            return None
+        if needs_llm_verify:
+            verdict = await validate_cross_user_reuse(
+                new_question=question,
+                cached_question=str(match.get("candidate_question") or ""),
+                cached_answer=_answer_preview(payload),
+                model_id=model_id,
+            )
+            return (payload, "verified") if verdict is True else None
         try:
             same = await validate_intent_match(
                 new_question=question,
@@ -108,7 +258,7 @@ async def lookup(question: str, key: str, language: str, model_id: str) -> Optio
             logger.debug(f"answer reuse: intent check failed: {exc}")
             same = None
         if same is True:
-            return match["candidate_payload"], "similar"
+            return payload, "similar"
     return None
 
 
@@ -119,15 +269,28 @@ async def store(
     payload: Dict[str, Any],
     model_id: str,
     ttl: Optional[int] = None,
+    *,
+    owner_id: Optional[str] = None,
 ) -> None:
     """Remember an answer (best effort: a cache problem never reaches the student)."""
+    ctx = _reuse_ctx.get()
+    eff_owner = owner_id if owner_id is not None else ctx.get("requester_id")
+    metadata: Dict[str, Any] = {}
+    if eff_owner:
+        metadata["owner_id"] = str(eff_owner)
+    if ctx.get("category_notebook_id"):
+        metadata["category_notebook_id"] = str(ctx["category_notebook_id"])
+    if ctx.get("cited_source_ids"):
+        metadata["cited_source_ids"] = list(ctx["cited_source_ids"])
     try:
+        answer_text = _answer_preview(payload).strip()
         await set_cached_answer(
             question,
-            str(payload.get("answer") or payload.get("text") or ""),
+            answer_text,
             key,
             language,
             model_id=model_id or None,
+            scope_metadata=metadata or None,
             payload=payload,
             ttl=ttl,
         )
@@ -147,4 +310,12 @@ async def default_model_id() -> str:
         return ""
 
 
-__all__: List[str] = ["notebook_fingerprints", "scope_key", "lookup", "store", "default_model_id"]
+__all__: List[str] = [
+    "cross_user_context",
+    "notebook_fingerprints",
+    "notebook_category_key",
+    "scope_key",
+    "lookup",
+    "store",
+    "default_model_id",
+]

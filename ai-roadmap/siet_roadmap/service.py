@@ -42,6 +42,8 @@ class RoadmapNode(BaseModel):
     description: str = ""
     category: str = "general"
     order: int = 0
+    parent: Optional[str] = None
+    level: int = 0
 
 
 class RoadmapEdge(BaseModel):
@@ -87,6 +89,8 @@ def _enforce_roadmap_invariants(payload: Dict[str, Any]) -> Dict[str, Any]:
             order = int(raw.get("order") or index)
         except (TypeError, ValueError):
             order = index
+        parent_raw = raw.get("parent")
+        parent = str(parent_raw).strip() if parent_raw is not None and str(parent_raw).strip() else None
         nodes.append(
             {
                 "id": node_id,
@@ -94,8 +98,26 @@ def _enforce_roadmap_invariants(payload: Dict[str, Any]) -> Dict[str, Any]:
                 "description": description,
                 "category": category,
                 "order": order,
+                **({"parent": parent} if parent else {}),
             }
         )
+
+    # Keep only valid parent references and derive level (0=main, 1=sub, 2=detail)
+    by_id = {n["id"]: n for n in nodes}
+    for n in nodes:
+        parent = n.get("parent")
+        if parent and (parent not in by_id or parent == n["id"]):
+            n.pop("parent", None)
+    for n in nodes:
+        if "parent" in n:
+            depth = 0
+            cur = n
+            visited = {n["id"]}
+            while cur.get("parent") and cur["parent"] in by_id and cur["parent"] not in visited and depth < 3:
+                visited.add(cur["parent"])
+                cur = by_id[cur["parent"]]
+                depth += 1
+            n["level"] = min(depth, 2)
 
     edges_raw = payload.get("edges") or []
     edges: List[Dict[str, str]] = []
@@ -152,8 +174,8 @@ async def generate_roadmap(
     description = (description or "").strip()
     if not description:
         raise InvalidInputError("Description is required")
-    if node_count < 3 or node_count > 50:
-        raise InvalidInputError("node_count must be between 3 and 50")
+    if node_count < 3 or node_count > 200:
+        raise InvalidInputError("node_count must be between 3 and 200")
 
     rag_context = await _retrieve_rag_context(description, notebook_ids)
     cache_key_payload = {

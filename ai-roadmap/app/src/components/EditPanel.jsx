@@ -6,8 +6,21 @@ import { Close } from './icons'
 /**
  * "สั่งแก้ด้วย AI": the learner types what to change and the AI edits this
  * roadmap in place. `onSubmit(text)` resolves true when the edit was saved.
+ * When `embedded` is true, renders cleanly inside the right sidebar.
  */
-export default function EditPanel({ cost, exempt, balance, busy, canUndo, undoing, lockedReason, onSubmit, onUndo, onClose }) {
+export default function EditPanel({
+  cost,
+  exempt,
+  balance,
+  busy,
+  canUndo,
+  undoing,
+  lockedReason,
+  onSubmit,
+  onUndo,
+  onClose,
+  embedded = false,
+}) {
   const [text, setText] = useState('')
   const boxRef = useRef(null)
   useEffect(() => {
@@ -22,14 +35,16 @@ export default function EditPanel({ cost, exempt, balance, busy, canUndo, undoin
   }
 
   return (
-    <section className="edit-panel" aria-labelledby="edit-panel-title">
+    <section className={embedded ? 'edit-panel edit-panel-embedded' : 'edit-panel'} aria-labelledby="edit-panel-title">
       <div className="edit-panel-head">
         <h2 id="edit-panel-title" className="h3">
           สั่งแก้ Roadmap ด้วย AI
         </h2>
-        <button type="button" className="icon-button" onClick={onClose} aria-label="ปิดกล่องสั่งแก้" title="ปิด">
-          <Close />
-        </button>
+        {!embedded && onClose && (
+          <button type="button" className="icon-button" onClick={onClose} aria-label="ปิดกล่องสั่งแก้" title="ปิด">
+            <Close />
+          </button>
+        )}
       </div>
 
       {busy ? (

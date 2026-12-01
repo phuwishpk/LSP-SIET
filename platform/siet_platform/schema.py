@@ -447,6 +447,49 @@ STATEMENTS: list[str] = RENAMES + [
         INDEX idx_notif_user (recipient_id, is_read, id)
     ) {_TABLE_OPTS}
     """,
+    # ------------------------------------------------- per-user question token ledger
+    # One row for EVERY user question/action (including cache hits) so each user
+    # has an auditable history of tokens consumed, cache savings, and cost.
+    f"""
+    CREATE TABLE IF NOT EXISTS user_question_tokens (
+        id               BIGINT AUTO_INCREMENT PRIMARY KEY,
+        user_id          INT NOT NULL,
+        feature          VARCHAR(32) NOT NULL,
+        session_id       VARCHAR(96) NULL,
+        node_id          VARCHAR(64) NULL,
+        question_preview VARCHAR(240) NOT NULL,
+        input_tokens     INT NOT NULL DEFAULT 0,
+        output_tokens    INT NOT NULL DEFAULT 0,
+        cached_tokens    INT NOT NULL DEFAULT 0,
+        thinking_tokens  INT NOT NULL DEFAULT 0,
+        total_tokens     INT NOT NULL DEFAULT 0,
+        cost_usd         DECIMAL(12, 6) NOT NULL DEFAULT 0,
+        cost_thb         DECIMAL(12, 4) NOT NULL DEFAULT 0,
+        points_charged   INT NOT NULL DEFAULT 0,
+        cache_hit        TINYINT(1) NOT NULL DEFAULT 0,
+        cache_match      VARCHAR(16) NULL,
+        created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_uqt_user_time (user_id, created_at),
+        INDEX idx_uqt_session (user_id, session_id, id)
+    ) {_TABLE_OPTS}
+    """,
+    # ------------------------------------------------- per-user roadmap node Q&A history
+    # Persists each user's per-node AI chat inside a roadmap so threads survive
+    # page reloads and can be resumed or saved to personal knowledge memory.
+    f"""
+    CREATE TABLE IF NOT EXISTS roadmap_node_messages (
+        id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+        user_id    INT NOT NULL,
+        session_id VARCHAR(96) NOT NULL,
+        node_id    VARCHAR(64) NOT NULL,
+        role       VARCHAR(16) NOT NULL,
+        content    LONGTEXT NOT NULL,
+        meta_json  LONGTEXT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_rnm_user_session (user_id, session_id, id),
+        INDEX idx_rnm_node (user_id, session_id, node_id, id)
+    ) {_TABLE_OPTS}
+    """,
 ]
 
 
