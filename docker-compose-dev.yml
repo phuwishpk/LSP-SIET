@@ -175,11 +175,13 @@ services:
     image: node:22-alpine
     container_name: kmitlai_dev_lsp_siet_frontend
     working_dir: /platform/frontend
-    command: sh -c "npm install && npm run dev -- -H 0.0.0.0 -p 3000"
+    command: sh -c "npm install && npx next dev --webpack -H 0.0.0.0 -p 3000"
     environment:
       - NODE_ENV=development
       - PORT=3000
       - HOSTNAME=0.0.0.0
+      - WATCHPACK_POLLING=true
+      - CHOKIDAR_USEPOLLING=true
       # Server-side (Next.js rewrites) proxies /api → API container via docker DNS
       - INTERNAL_API_URL=http://kmitlai_dev_lsp_siet_api:5055
       # Browser-side URLs
@@ -197,13 +199,19 @@ services:
       # so its tsconfig paths (../../<part>/frontend/src) resolve as on the host.
       - ./platform/frontend:/platform/frontend
       - frontend_node_modules_dev:/platform/frontend/node_modules
-      # SIET frontend packages (imported as @siet/*). Their node_modules symlink
-      # points at ../../platform/frontend/node_modules (shared/: ../platform/...).
+      - frontend_next_dev:/platform/frontend/.next
+      # SIET frontend packages (imported as @siet/*). Mount the same node_modules
+      # volume into each package so resolution works cleanly across Windows/macOS/Linux.
       - ./kmitl-rag/frontend:/kmitl-rag/frontend
+      - frontend_node_modules_dev:/kmitl-rag/frontend/node_modules
       - ./community/frontend:/community/frontend
+      - frontend_node_modules_dev:/community/frontend/node_modules
       - ./my-ai-quiz/frontend:/my-ai-quiz/frontend
+      - frontend_node_modules_dev:/my-ai-quiz/frontend/node_modules
       - ./ai-roadmap/frontend:/ai-roadmap/frontend
+      - frontend_node_modules_dev:/ai-roadmap/frontend/node_modules
       - ./shared:/shared
+      - frontend_node_modules_dev:/shared/node_modules
     networks:
       - kmitlai_default
     ports:
@@ -281,3 +289,4 @@ volumes:
   mariadb_data_dev:
   redis_data_dev:
   frontend_node_modules_dev:
+  frontend_next_dev:
