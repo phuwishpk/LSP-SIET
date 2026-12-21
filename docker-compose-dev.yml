@@ -175,7 +175,12 @@ services:
     image: node:22-alpine
     container_name: kmitlai_dev_lsp_siet_frontend
     working_dir: /platform/frontend
-    command: sh -c "npm install && npx next dev --webpack -H 0.0.0.0 -p 3000"
+    command: >
+      sh -c "for d in kmitl-rag community my-ai-quiz ai-roadmap; do
+               mkdir -p /$$d/frontend && ln -sfn /platform/frontend/node_modules /$$d/frontend/node_modules;
+             done &&
+             mkdir -p /shared && ln -sfn /platform/frontend/node_modules /shared/node_modules &&
+             npm install && npx next dev --webpack -H 0.0.0.0 -p 3000"
     environment:
       - NODE_ENV=development
       - PORT=3000
@@ -200,18 +205,16 @@ services:
       - ./platform/frontend:/platform/frontend
       - frontend_node_modules_dev:/platform/frontend/node_modules
       - frontend_next_dev:/platform/frontend/.next
-      # SIET frontend packages (imported as @siet/*). Mount the same node_modules
-      # volume into each package so resolution works cleanly across Windows/macOS/Linux.
-      - ./kmitl-rag/frontend:/kmitl-rag/frontend
-      - frontend_node_modules_dev:/kmitl-rag/frontend/node_modules
-      - ./community/frontend:/community/frontend
-      - frontend_node_modules_dev:/community/frontend/node_modules
-      - ./my-ai-quiz/frontend:/my-ai-quiz/frontend
-      - frontend_node_modules_dev:/my-ai-quiz/frontend/node_modules
-      - ./ai-roadmap/frontend:/ai-roadmap/frontend
-      - frontend_node_modules_dev:/ai-roadmap/frontend/node_modules
-      - ./shared:/shared
-      - frontend_node_modules_dev:/shared/node_modules
+      # SIET frontend packages (imported as @siet/*). Mount only src/ (and shared
+      # assets) so /<part>/frontend/node_modules is a real Linux symlink pointing to
+      # /platform/frontend/node_modules (prevents duplicate React / React Query instances).
+      - ./kmitl-rag/frontend/src:/kmitl-rag/frontend/src
+      - ./community/frontend/src:/community/frontend/src
+      - ./my-ai-quiz/frontend/src:/my-ai-quiz/frontend/src
+      - ./ai-roadmap/frontend/src:/ai-roadmap/frontend/src
+      - ./shared/components:/shared/components
+      - ./shared/mascot:/shared/mascot
+      - ./shared/index.ts:/shared/index.ts
     networks:
       - kmitlai_default
     ports:
