@@ -429,7 +429,7 @@ async def list_shared_notebooks(
     workspace, marked ``visibility="private"`` — the operator is accountable for
     all content and must be able to inspect what the AI can be asked about.
 
-    Each item: ``{id, name, description, kind, visibility, owner_label,
+    Each item: ``{id, name, description, kind, course_id, visibility, owner_label,
     archived, source_count, sources: [{id, title, chunks}]}``. Only notebooks
     holding at least one source are returned, so empty scratch notebooks never
     show up.
@@ -477,6 +477,8 @@ async def list_shared_notebooks(
         if not nb_id:
             continue
         owner = str(row.get("owner_id") or "")
+        course_key = owner.split(":", 1)[1] if owner.startswith("course:") else ""
+        course_id = int(course_key) if course_key.isdigit() else None
         # Belt and braces: a personal library whose MariaDB link was lost is
         # still private, whoever owns it.
         is_personal = nb_id in ctx["personal_notebooks"] or name.startswith(PERSONAL_NOTEBOOK_PREFIX)
@@ -501,7 +503,7 @@ async def list_shared_notebooks(
                 who = person.get("display_name") or person.get("username") or (owner or "ไม่ทราบเจ้าของ")
                 owner_label = f"ส่วนตัวของ {who}"
         elif kind == "course":
-            course = ctx["courses"].get(int(owner.split(":", 1)[1]), {})
+            course = ctx["courses"].get(course_id, {}) if course_id is not None else {}
             owner_label = f"คลังวิชา {course.get('code') or ''}".strip()
         elif owner.isdigit():
             person = ctx["staff"].get(int(owner), {})
@@ -515,6 +517,8 @@ async def list_shared_notebooks(
                 "name": name or "Notebook",
                 "description": str(row.get("description") or ""),
                 "kind": kind,
+                # the course room a course library belongs to (None otherwise)
+                "course_id": course_id if kind == "course" else None,
                 "visibility": visibility,
                 "archived": bool(row.get("archived")),
                 "owner_label": owner_label,
@@ -583,6 +587,74 @@ async def visible_notebook_ids(user: User) -> List[str]:
     return [nb["id"] for nb in await list_shared_notebooks(with_sources=False, viewer=user)]
 
 
+# How many notebooks / single sources one request may pick (the AI Roadmap form
+# lets a learner tick whole courses, notebooks and single files together).
+MAX_PICKED_NOTEBOOKS = 20
+MAX_PICKED_SOURCES = 50
+
+
+async def source_ids_of_notebooks(notebook_ids: Sequence[str]) -> List[str]:
+    """Every source in these notebooks (already checked as readable by the caller)."""
+    ids = [n for n in dict.fromkeys(notebook_ids or []) if is_valid_record_id(n, "notebook")]
+    if not ids:
+        return []
+    rows = await repo_query(
+        "SELECT in AS source FROM reference WHERE out IN $nbs",
+        {"nbs": [ensure_record_id(n) for n in ids]},
+    )
+    return list(dict.fromkeys(str(r.get("source")) for r in rows or [] if r.get("source")))
+
+
+PREVIEW_CHARS = 4000
+
+
+async def source_text_preview(source_id: str, limit: int = PREVIEW_CHARS) -> Dict[str, Any]:
+    """
+    The start of a source's text, for "ดูเนื้อหา" before a learner ticks it.
+    The caller checks that the user may read the source.
+    """
+    if not is_valid_record_id(source_id, "source"):
+        raise LibraryError("ไม่พบเอกสารนี้")
+    rows = await repo_query(
+        "SELECT title, string::slice(full_text ?? '', 0, $n) AS text, string::len(full_text ?? '') AS chars FROM $id",
+        {"id": ensure_record_id(source_id), "n": int(limit)},
+    )
+    row = (rows or [{}])[0] or {}
+    chars = int(row.get("chars") or 0)
+    return {"title": str(row.get("title") or ""), "text": str(row.get("text") or ""), "chars": chars, "truncated": chars > limit}
+
+
+async def describe_notebooks(user: User, notebook_ids: Sequence[str]) -> List[Dict[str, Any]]:
+    """
+    Name the notebooks a scope resolved to: ``[{id, kind: personal|course|staff, label}]``,
+    so "อัตโนมัติ" can show what it will search.
+    """
+    ids = [str(n) for n in dict.fromkeys(notebook_ids or [])]
+    if not ids:
+        return []
+    personal = str(user.library_notebook_id) if user.library_notebook_id else None
+    placeholders = ", ".join(f":n{i}" for i in range(len(ids)))
+    async with _mariadb_session() as session:
+        rows = (
+            await session.execute(
+                text(f"SELECT code, name, library_notebook_id FROM rooms WHERE library_notebook_id IN ({placeholders})"),
+                {f"n{i}": v for i, v in enumerate(ids)},
+            )
+        ).all()
+    courses = {str(r[2]): f"{r[0] or ''} {r[1] or ''}".strip() for r in rows}
+    shared = {str(nb["id"]): nb["name"] for nb in await list_shared_notebooks(with_sources=False, viewer=user)}
+    items: List[Dict[str, Any]] = []
+    for nb_id in ids:
+        if nb_id == personal:
+            items.append({"id": nb_id, "kind": "personal", "label": "ไฟล์ของฉัน"})
+        elif nb_id in courses:
+            items.append({"id": nb_id, "kind": "course", "label": courses[nb_id] or "รายวิชา"})
+        elif nb_id in shared:
+            items.append({"id": nb_id, "kind": "staff", "label": shared[nb_id]})
+    order = {"personal": 0, "course": 1, "staff": 2}
+    return sorted(items, key=lambda item: (order[item["kind"]], item["label"]))
+
+
 async def resolve_knowledge_pick(
     user: User,
     *,
@@ -601,8 +673,8 @@ async def resolve_knowledge_pick(
     Returns ``{"notebook_ids": [...], "source_ids": [...] | None, "label": str}``.
     ``source_ids`` is ``None`` when whole notebooks were picked.
     """
-    wanted_nbs = [n for n in (notebook_ids or []) if is_valid_record_id(n, "notebook")][:20]
-    wanted_srcs = [s for s in (source_ids or []) if is_valid_record_id(s, "source")][:20]
+    wanted_nbs = [n for n in (notebook_ids or []) if is_valid_record_id(n, "notebook")][:MAX_PICKED_NOTEBOOKS]
+    wanted_srcs = [s for s in (source_ids or []) if is_valid_record_id(s, "source")][:MAX_PICKED_SOURCES]
     if not wanted_nbs and not wanted_srcs:
         raise LibraryError("ยังไม่ได้เลือก notebook หรือเอกสาร")
 
@@ -841,7 +913,7 @@ def can_manage_document(
 
 
 async def list_documents_by_ids(user: User, ids: Sequence[int]) -> List[Dict[str, Any]]:
-    clean = [int(i) for i in ids][:20]
+    clean = [int(i) for i in ids][:MAX_PICKED_SOURCES]
     if not clean:
         return []
     placeholders = ", ".join(f":id{i}" for i in range(len(clean)))
@@ -1258,6 +1330,13 @@ async def _embed_source(source_id: str, content: str, file_path: Optional[str]) 
             }
             for idx, (chunk, embedding) in enumerate(zip(chunks, embeddings))
         ],
+    )
+    # Touched once the chunks are searchable: KMITL RAG AI's answer cache keys on
+    # each notebook's latest source change, so answers given while this source was
+    # still being embedded are not reused afterwards.
+    await repo_query(
+        "UPDATE $source_id SET updated = time::now()",
+        {"source_id": ensure_record_id(source_id)},
     )
     return len(chunks)
 

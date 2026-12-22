@@ -12,11 +12,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 
 from siet_core.env import env
+from siet_core.utils.embedding import generate_embedding
 from siet_platform.cache.metrics import cache_metrics
 from siet_platform.cache.service import cache_service
 from siet_platform.cache.threshold_tuner import threshold_tuner
-from siet_core.utils.embedding import generate_embedding
-
 
 ANSWER_CACHE_TTL = int(env("LSP_SIET_ANSWER_CACHE_TTL", "3600"))
 ANSWER_CACHE_THRESHOLD = float(
@@ -193,6 +192,8 @@ def _entry_metadata(entry: Dict[str, Any]) -> Dict[str, Any]:
         "cached_question": entry.get("normalized_question") or entry.get("question"),
         "created_at": entry.get("created_at"),
         "expires_at": entry.get("expires_at"),
+        # the caller's whole result, when it stored one (None for plain answers)
+        "payload": entry.get("payload"),
     }
 
 
@@ -208,6 +209,35 @@ def _classify_semantic(similarity: float) -> str:
     if similarity >= _get_mid_threshold():
         return "mid"
     return "low"
+
+
+def _expired(entry: Dict[str, Any]) -> bool:
+    """
+    True once an entry's own ``expires_at`` has passed. Redis TTLs alone do not
+    end an entry: the semantic index is one key per scope, re-saved (with a fresh
+    TTL) by every later store or hit, so each entry carries its own deadline.
+    """
+    stamp = entry.get("expires_at") if isinstance(entry, dict) else None
+    if not stamp:
+        return False
+    try:
+        deadline = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return False
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    return deadline <= datetime.now(timezone.utc)
+
+
+def _remaining_ttl(entry: Dict[str, Any]) -> int:
+    """Seconds an entry has left (at least 1), else its stored/default TTL."""
+    try:
+        deadline = datetime.fromisoformat(str(entry.get("expires_at")))
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        return max(1, int((deadline - datetime.now(timezone.utc)).total_seconds()))
+    except (TypeError, ValueError):
+        return int(entry.get("ttl") or ANSWER_CACHE_TTL)
 
 
 async def _increment_entry_hit_count(scope: str, normalized: str) -> int:
@@ -227,10 +257,8 @@ async def _increment_entry_hit_count(scope: str, normalized: str) -> int:
     # Refresh created_at only on first hit (we don't want it to drift);
     # we do bump last_hit_at so the dashboard can show recency.
     entry["last_hit_at"] = datetime.now(timezone.utc).isoformat()
-    # Preserve original TTL by re-reading and reusing it; default to our
-    # constant if the original was unset.
-    ttl = ANSWER_CACHE_TTL
-    await cache_service.set_json(exact_key, entry, ttl=ttl)
+    # Keep the entry's own deadline (a day for web results), never extend or cut it.
+    await cache_service.set_json(exact_key, entry, ttl=_remaining_ttl(entry))
     return current
 
 
@@ -260,7 +288,7 @@ async def get_cached_answer(
     scope = _hash(f"{context_key}:{_normalize_language_tag(language)}")
     exact_key = f"answer:exact:{scope}:{_hash(normalized)}"
     exact = await cache_service.get_json(exact_key)
-    if isinstance(exact, dict) and exact.get("answer"):
+    if isinstance(exact, dict) and exact.get("answer") and not _expired(exact):
         hit_count = await _increment_entry_hit_count(scope, normalized)
         cache_metrics.record_answer_entry_hit(hit_count)
         match: CacheMatch = {
@@ -279,6 +307,8 @@ async def get_cached_answer(
         return str(exact["answer"]), None, match
 
     entries = await cache_service.get_json(f"answer:semantic:{scope}") or []
+    if isinstance(entries, list):
+        entries = [entry for entry in entries if isinstance(entry, dict) and not _expired(entry)]
     if not isinstance(entries, list) or not entries:
         cache_metrics.record_answer_miss("miss")
         return None, None, _empty_match()
@@ -317,7 +347,8 @@ async def get_cached_answer(
             await cache_service.set_json(
                 f"answer:semantic:{scope}",
                 entries[-ANSWER_CACHE_MAX_ENTRIES:],
-                ttl=ANSWER_CACHE_TTL,
+                # keep the TTL the entries were stored with (e.g. a day for web results)
+                ttl=int((best[1] or {}).get("ttl") or ANSWER_CACHE_TTL),
             )
         except Exception as exc:
             logger.debug(f"Failed to persist hit_count: {exc}")
@@ -352,6 +383,7 @@ async def get_cached_answer(
             ),
             "candidate_intent": best[1].get("intent"),
             "candidate_entities": best[1].get("entities"),
+            "candidate_payload": best[1].get("payload"),
             "hit_count": int((best[1] or {}).get("hit_count", 0) or 0),
             **_entry_metadata(best[1]),
         }
@@ -382,6 +414,8 @@ async def set_cached_answer(
     entities: Optional[Dict[str, Any]] = None,
     quality_score: Optional[float] = None,
     model_id: Optional[str] = None,
+    payload: Optional[Dict[str, Any]] = None,
+    ttl: Optional[int] = None,
 ) -> None:
     """
     Store an answer for free exact hits and low-cost semantic hits.
@@ -426,8 +460,9 @@ async def set_cached_answer(
             entities = extracted_entities
 
     scope = _hash(f"{context_key}:{_normalize_language_tag(language)}")
+    ttl_seconds = int(ttl or ANSWER_CACHE_TTL)
     now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(seconds=ANSWER_CACHE_TTL)
+    expires_at = now + timedelta(seconds=ttl_seconds)
     metadata: Dict[str, Any] = {
         "question": question,
         "normalized_question": normalized,
@@ -443,13 +478,17 @@ async def set_cached_answer(
         metadata["entities"] = entities
     if quality_score is not None:
         metadata["quality_score"] = float(quality_score)
+    if payload is not None:
+        metadata["payload"] = payload
+    if ttl is not None:
+        metadata["ttl"] = ttl_seconds
     if scope_metadata:
         metadata.update(scope_metadata)
 
     await cache_service.set_json(
         f"answer:exact:{scope}:{_hash(normalized)}",
         metadata,
-        ttl=ANSWER_CACHE_TTL,
+        ttl=ttl_seconds,
     )
     cache_metrics.record_answer_set()
 
@@ -464,12 +503,14 @@ async def set_cached_answer(
     entries = [
         entry
         for entry in entries
-        if entry.get("normalized_question") != normalized
+        if isinstance(entry, dict)
+        and entry.get("normalized_question") != normalized
+        and not _expired(entry)
     ]
     metadata["embedding"] = query_embedding
     entries.append(metadata)
     await cache_service.set_json(
-        index_key, entries[-ANSWER_CACHE_MAX_ENTRIES:], ttl=ANSWER_CACHE_TTL
+        index_key, entries[-ANSWER_CACHE_MAX_ENTRIES:], ttl=ttl_seconds
     )
 
 

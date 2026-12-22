@@ -266,13 +266,23 @@ class StudyRoadmapBody(BaseModel):
     # (per ``web``) and the model's own knowledge.
     scope: Literal["auto", "course", "personal", "document", "notebook", "none"] = "auto"
     course_id: Optional[int] = None
-    # Several documents may be picked at once, together with notebook sources.
-    document_ids: List[int] = Field(default_factory=list, max_length=20)
+    # Several documents may be picked at once, together with notebook sources,
+    # whole courses and all of the learner's own files.
+    document_ids: List[int] = Field(default_factory=list, max_length=50)
     notebook_ids: List[str] = Field(default_factory=list, max_length=20)
-    source_ids: List[str] = Field(default_factory=list, max_length=20)
+    source_ids: List[str] = Field(default_factory=list, max_length=50)
+    course_ids: List[int] = Field(default_factory=list, max_length=10)
+    include_personal: bool = False
     # Web support: "auto" = web text only where the library has nothing (every node
     # still gets reading links), "always" = web text everywhere, "off" = no web.
     web: Literal["auto", "always", "off"] = "auto"
+    # What the learner says about themselves (None = not given).
+    level: Optional[Literal["beginner", "intermediate", "advanced"]] = None
+    duration: Optional[Literal["1w", "2w", "1m", "semester"]] = None
+    focus: Optional[Literal["theory", "practice", "project", "exam"]] = None
+
+    def preferences(self) -> Dict[str, str]:
+        return {k: v for k, v in (("level", self.level), ("duration", self.duration), ("focus", self.focus)) if v}
 
 
 class NotificationsRead(BaseModel):
@@ -1488,7 +1498,7 @@ async def my_roadmap(session_id: str, user: User = Depends(get_current_user)) ->
 
 
 async def _roadmap_detail(session: RoadmapSession, shared: Dict[str, int]) -> Dict[str, Any]:
-    from siet_community import roadmap_plan
+    from siet_community import roadmap_edit, roadmap_plan
 
     # The post keeps its own copy; after an expansion it lags behind until the
     # author pushes the new version.
@@ -1504,11 +1514,16 @@ async def _roadmap_detail(session: RoadmapSession, shared: Dict[str, int]) -> Di
         "edges": session.edges or [],
         "settings": session.settings,
         "post_outdated": outdated,
+        "can_undo": await roadmap_edit.can_undo(session),
     }
 
 
 class RoadmapExpandBody(BaseModel):
     node_id: str = Field(..., min_length=1, max_length=64)
+
+
+class RoadmapEditBody(BaseModel):
+    instruction: str = Field(..., min_length=1, max_length=500)
 
 
 async def _expansion_scope(user: User, session: RoadmapSession) -> tuple[List[str], Optional[List[str]]]:
@@ -1525,6 +1540,8 @@ async def _expansion_scope(user: User, session: RoadmapSession) -> tuple[List[st
             document_ids=saved.get("document_ids") or [],
             notebook_ids=saved.get("notebook_ids") or [],
             source_ids=saved.get("source_ids") or [],
+            course_ids=saved.get("course_ids") or [],
+            include_personal=bool(saved.get("include_personal")),
         )
         notebook_ids, source_ids, _label = await _study_scope(user, body)
         return notebook_ids, source_ids
@@ -1561,6 +1578,7 @@ async def expand_my_roadmap(
             notebook_ids=notebook_ids,
             source_ids=source_ids,
             web_mode=(session.settings or {}).get("web") or "auto",
+            files_only=_files_only(session.settings or {}),
         )
     except (InvalidInputError, ConfigurationError) as exc:
         await points.refund(charge, "roadmap expansion failed")
@@ -1588,6 +1606,78 @@ async def expand_my_roadmap(
         "charged": charge.amount,
         "balance": await points.get_balance(uid),
     }
+
+
+async def _sync_roadmap_post(uid: int, session: RoadmapSession) -> tuple[Dict[str, int], Optional[int]]:
+    """A roadmap already in the feed shows its new version right away (as expansion does)."""
+    shared = await repo.roadmap_posts_for_author(uid, [str(session.id)])
+    synced_post_id = shared.get(str(session.id))
+    if synced_post_id:
+        await repo.update_post_snapshot(int(synced_post_id), _roadmap_snapshot(session))
+    return shared, synced_post_id
+
+
+@router.post("/roadmaps/mine/{session_id}/edit")
+async def edit_my_roadmap(
+    session_id: str, body: RoadmapEditBody, user: User = Depends(get_current_user)
+) -> Dict[str, Any]:
+    """Change the roadmap as the typed instruction asks ("สั่งแก้ด้วย AI"); one undo is kept."""
+    from siet_community import roadmap_edit
+
+    uid = _uid(user)
+    session = await _my_roadmap_or_404(session_id, user)
+    notebook_ids, source_ids = await _expansion_scope(user, session)
+    try:
+        charge = await points.charge(user, "roadmap_edit", ref_type="roadmap_session", ref_id=str(session.id))
+    except points.InsufficientPoints as exc:
+        raise _insufficient(exc)
+
+    try:
+        changes = await roadmap_edit.edit_roadmap(
+            session=session,
+            instruction=body.instruction,
+            notebook_ids=notebook_ids,
+            source_ids=source_ids,
+            web_mode=(session.settings or {}).get("web") or "auto",
+            files_only=_files_only(session.settings or {}),
+        )
+    except (InvalidInputError, ConfigurationError) as exc:
+        await points.refund(charge, "roadmap edit failed")
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ExternalServiceError as exc:
+        await points.refund(charge, "roadmap edit failed")
+        raise HTTPException(status_code=502, detail=str(exc))
+    except (throttle.ProviderBusy, RateLimitError):
+        await points.refund(charge, "roadmap edit failed")
+        raise
+    except Exception as exc:
+        await points.refund(charge, "roadmap edit failed")
+        raise _internal_error(exc, "roadmap edit failed")
+
+    shared, synced_post_id = await _sync_roadmap_post(uid, session)
+    return {
+        **await _roadmap_detail(session, shared),
+        "changes": {key: changes[key] for key in ("added", "removed", "updated")},
+        "summary": changes.get("summary") or "",
+        "synced_post_id": synced_post_id,
+        "charged": charge.amount,
+        "balance": await points.get_balance(uid),
+    }
+
+
+@router.post("/roadmaps/mine/{session_id}/edit/undo")
+async def undo_my_roadmap_edit(session_id: str, user: User = Depends(get_current_user)) -> Dict[str, Any]:
+    """Put back the version before the last AI edit (free; only while nothing changed since)."""
+    from siet_community import roadmap_edit
+
+    uid = _uid(user)
+    session = await _my_roadmap_or_404(session_id, user)
+    try:
+        await roadmap_edit.undo_edit(session)
+    except InvalidInputError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    shared, synced_post_id = await _sync_roadmap_post(uid, session)
+    return {**await _roadmap_detail(session, shared), "synced_post_id": synced_post_id}
 
 
 @router.delete("/roadmaps/mine/{session_id}")
@@ -1902,6 +1992,41 @@ async def list_library(
     }
 
 
+@router.get("/knowledge/preview")
+async def preview_knowledge(
+    doc_id: Optional[int] = None, source_id: Optional[str] = None, user: User = Depends(get_current_user)
+) -> Dict[str, Any]:
+    """The start of one file's text (library document or notebook source), to check it before ticking it."""
+    if (doc_id is None) == (source_id is None):
+        raise HTTPException(status_code=400, detail="ระบุไฟล์ที่ต้องการดู 1 ไฟล์")
+    if doc_id is not None:
+        doc = await library.get_document(doc_id)
+        if not doc or not await library.can_read_document(user, doc):
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสารนี้")
+        download = f"/api/community/library/{doc['id']}/download" if doc.get("kind") == "file" else None
+        if not doc.get("source_id"):
+            return {"title": doc["title"], "text": "", "chars": 0, "truncated": False, "download_url": download}
+        preview = await library.source_text_preview(str(doc["source_id"]))
+        return {**preview, "title": doc["title"], "download_url": download}
+    try:
+        await library.resolve_knowledge_pick(user, source_ids=[source_id])
+        preview = await library.source_text_preview(str(source_id))
+    except library.LibraryError:
+        raise HTTPException(status_code=404, detail="ไม่พบเอกสารนี้ หรือคุณไม่มีสิทธิ์อ่าน")
+    return {**preview, "download_url": None}
+
+
+@router.get("/knowledge/auto")
+async def knowledge_auto(user: User = Depends(get_current_user)) -> Dict[str, Any]:
+    """Every library the "อัตโนมัติ" scope searches for this user, by name."""
+    try:
+        ids = await library.notebook_ids_for_scope(user, scope="auto", course_id=None)
+    except library.LibraryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    items = await library.describe_notebooks(user, ids)
+    return {"items": items[:200], "total": len(items)}
+
+
 @router.get("/library/{doc_id}")
 async def get_library_document(
     doc_id: int, user: User = Depends(get_current_user)
@@ -2209,10 +2334,16 @@ async def _study_scope(
     """The knowledge a quiz or roadmap request may read: ``(notebook_ids, source_ids, label)``."""
     if body.scope == "none":
         return [], None, "ไม่ใช้คลังความรู้"
+    course_ids = list(dict.fromkeys(getattr(body, "course_ids", None) or []))
+    personal = bool(getattr(body, "include_personal", False))
     if body.scope in ("document", "notebook") and not (
-        body.document_ids or body.notebook_ids or body.source_ids
+        body.document_ids or body.notebook_ids or body.source_ids or course_ids or personal
     ):
         raise HTTPException(status_code=400, detail="เลือก notebook หรือเอกสารก่อน")
+    # Roadmap requests only (the quiz form picks one kind of source at a time).
+    mixed = hasattr(body, "course_ids") and bool(body.notebook_ids and (body.document_ids or body.source_ids))
+    if course_ids or personal or mixed:
+        return await _combined_scope(user, body, course_ids, personal)
     pick = await _resolve_pick(user, body.document_ids, body.notebook_ids, body.source_ids)
     if pick is not None:
         return pick
@@ -2220,6 +2351,70 @@ async def _study_scope(
         user, body.scope, body.course_id, body.document_ids
     )
     return notebook_ids, None, label
+
+
+def _files_only(picks: Any) -> bool:
+    """
+    True when the learner picked single files only (no whole course, notebook
+    or "all my files"): those files are read as they are, without the
+    similarity floor that keeps off-topic passages of a whole library out.
+    """
+    get = picks.get if isinstance(picks, dict) else (lambda key: getattr(picks, key, None))
+    whole = get("course_ids") or get("include_personal") or get("notebook_ids")
+    return bool((get("document_ids") or get("source_ids")) and not whole)
+
+
+async def _combined_scope(
+    user: User, body: Any, course_ids: List[int], personal: bool
+) -> tuple[List[str], Optional[List[str]], str]:
+    """
+    Whole libraries (courses, staff notebooks, all my files) together with single files.
+
+    Whole libraries are searched whole. When single files were picked as well,
+    the search is narrowed to those files plus every source of the whole
+    libraries, so a picked file never opens up the rest of its own notebook.
+    An old library row without a source can only be read with its notebook.
+    """
+    whole: List[str] = []
+    singles: List[str] = []
+    single_notebooks: List[str] = []
+    parts = 0
+    try:
+        for course_id in course_ids:
+            whole += await library.notebook_ids_for_scope(user, scope="course", course_id=course_id)
+            parts += 1
+        if personal:
+            whole += await library.notebook_ids_for_scope(user, scope="personal", course_id=None)
+            parts += 1
+        if body.notebook_ids:
+            picked = await library.resolve_knowledge_pick(user, notebook_ids=body.notebook_ids)
+            whole += picked["notebook_ids"]
+            parts += len(picked["notebook_ids"])
+        if body.source_ids:
+            picked = await library.resolve_knowledge_pick(user, source_ids=body.source_ids)
+            singles += picked["source_ids"] or []
+            single_notebooks += picked["notebook_ids"]
+            parts += len(picked["source_ids"] or [])
+        if body.document_ids:
+            docs = await library.scope_for_documents(user, body.document_ids)
+            if docs["source_ids"] is None:
+                whole += docs["notebook_ids"]
+            else:
+                singles += docs["source_ids"]
+                single_notebooks += docs["notebook_ids"]
+            parts += len(docs["source_ids"] or docs["notebook_ids"])
+    except library.LibraryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    whole = list(dict.fromkeys(whole))
+    if not whole and not singles:
+        raise HTTPException(status_code=400, detail="แหล่งความรู้ที่เลือกยังไม่มีเอกสาร เลือกแหล่งอื่นหรือแนบไฟล์ก่อน")
+    notebooks = list(dict.fromkeys(whole + single_notebooks))
+    sources: Optional[List[str]] = None
+    if singles and not set(single_notebooks) <= set(whole):
+        sources = list(dict.fromkeys(singles + await library.source_ids_of_notebooks(whole)))
+    elif singles:
+        sources = None  # every picked file sits inside a library that is read whole anyway
+    return notebooks, sources, f"แหล่งความรู้ที่เลือก {parts} แหล่ง"
 
 
 @router.post("/study/roadmap")
@@ -2251,6 +2446,8 @@ async def study_roadmap(
             source_ids=source_ids,
             web_mode=body.web,
             scope_label=label,
+            preferences=body.preferences(),
+            files_only=_files_only(body),
             # Kept with the roadmap so "expand" can reuse the same sources.
             settings={
                 "scope": body.scope,
@@ -2258,7 +2455,10 @@ async def study_roadmap(
                 "document_ids": body.document_ids,
                 "notebook_ids": body.notebook_ids,
                 "source_ids": body.source_ids,
+                "course_ids": body.course_ids,
+                "include_personal": body.include_personal,
                 "web": body.web,
+                "preferences": body.preferences(),
             },
             report=report,
         )
